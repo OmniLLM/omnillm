@@ -27,6 +27,16 @@ type Client struct {
 	stderr     io.Writer
 }
 
+type serverResponseError struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *serverResponseError) Error() string {
+	return fmt.Sprintf("server error (%d): %s", e.status, e.code)
+}
+
 // NewClient builds a Client from cobra persistent flags and environment variables.
 func NewClient(cmd *cobra.Command) *Client {
 	server := os.Getenv("OMNILLM_SERVER")
@@ -125,7 +135,8 @@ func (c *Client) do(method, path string, bodyObj any) ([]byte, error) {
 		var errResp map[string]interface{}
 		if jsonErr := json.Unmarshal(data, &errResp); jsonErr == nil {
 			if msg, ok := errResp["error"].(string); ok {
-				return nil, fmt.Errorf("server error (%d): %s", resp.StatusCode, msg)
+				message, _ := errResp["message"].(string)
+				return nil, &serverResponseError{status: resp.StatusCode, code: msg, message: message}
 			}
 			if msg, ok := errResp["message"].(string); ok {
 				return nil, fmt.Errorf("server error (%d): %s", resp.StatusCode, msg)
@@ -443,17 +454,11 @@ func resolveProviderID(cmd *cobra.Command, c *Client, args []string) (string, er
 	if err != nil {
 		return "", fmt.Errorf("fetch providers: %w", err)
 	}
-	var providers []map[string]interface{}
-	if err := json.Unmarshal(data, &providers); err != nil {
+	choices, err := providerEntityChoices(data)
+	if err != nil {
 		return "", fmt.Errorf("parse providers: %w", err)
 	}
-	ids := make([]string, 0, len(providers))
-	for _, p := range providers {
-		if id, ok := p["id"].(string); ok && id != "" {
-			ids = append(ids, id)
-		}
-	}
-	return resolveIDFromList("Select a provider:", ids)
+	return resolveEntityFromList("Select a provider:", choices)
 }
 
 // resolveVirtualModelID returns the virtual model ID from args[0] if present,
@@ -469,17 +474,9 @@ func resolveVirtualModelID(cmd *cobra.Command, c *Client, args []string) (string
 	if err != nil {
 		return "", fmt.Errorf("fetch virtual models: %w", err)
 	}
-	var resp map[string]interface{}
-	if err := json.Unmarshal(data, &resp); err != nil {
+	choices, err := virtualModelEntityChoices(data)
+	if err != nil {
 		return "", fmt.Errorf("parse virtual models: %w", err)
 	}
-	items, _ := resp["data"].([]interface{})
-	ids := make([]string, 0, len(items))
-	for _, item := range items {
-		vm, _ := item.(map[string]interface{})
-		if id, ok := vm["virtual_model_id"].(string); ok && id != "" {
-			ids = append(ids, id)
-		}
-	}
-	return resolveIDFromList("Select a virtual model:", ids)
+	return resolveEntityFromList("Select a virtual model:", choices)
 }

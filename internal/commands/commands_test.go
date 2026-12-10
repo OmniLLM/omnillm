@@ -16,7 +16,7 @@ func TestCompletionCmdExists(t *testing.T) {
 	if CompletionCmd == nil {
 		t.Fatal("CompletionCmd is nil")
 	}
-	if CompletionCmd.Use != "completion [bash|zsh|fish|powershell]" {
+	if CompletionCmd.Use != "completion <bash|zsh|fish|powershell>" {
 		t.Errorf("CompletionCmd.Use = %q, unexpected", CompletionCmd.Use)
 	}
 }
@@ -241,7 +241,7 @@ func TestUsageHelpers(t *testing.T) {
 
 func TestProviderCmdStructure(t *testing.T) {
 	expectedSubs := []string{
-		"list", "add", "delete", "activate", "deactivate",
+		"list", "add", "delete", "enable", "disable",
 		"switch", "rename", "priorities", "usage",
 	}
 	subNames := make(map[string]bool)

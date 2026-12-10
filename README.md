@@ -166,7 +166,7 @@ bun run dev
 bun run dev:frontend
 omnillm status
 omnillm restart
-omnillm logs --follow
+omnillm logs
 ```
 
 Make is limited to `make build`, `make install`, `make uninstall`,
@@ -322,18 +322,19 @@ High-value admin groups include:
 
 The main `omnillm` binary includes:
 
-- `start`
-- `usage`
-- `check-usage`
-- `sync-names`
-- `debug`
-- `provider` (login, instances, and models)
+- `start` / `stop` / `restart`
+- `provider` (login, instances, enable/disable, and models)
 - `virtualmodel`
+- `cache`
 - `config`
 - `settings`
 - `status`
-- `chat`
 - `logs`
+- `usage`
+- `doctor`
+- `debug`
+- `sync-names`
+- `completion`
 
 ### Provider management
 
@@ -350,11 +351,22 @@ omnillm provider login my-google --api-key "$GOOGLE_API_KEY"
 omnillm provider rename google-instance-id --alias my-google
 omnillm provider model list my-google
 omnillm provider model refresh "Google Production"
+
+# Inspect a provider or an exact model ID (including IDs with slashes).
+omnillm provider show my-google
+omnillm provider model show my-google vendor/model
+omnillm provider model show my-google vendor/model --output json
 ```
 
 Without `--new`, `provider login <type-or-provider>` re-authenticates the referenced provider when it exists; otherwise a supported provider type starts new-provider authentication. Use `--new <type>` when you explicitly want another instance of that provider type.
 
 Provider arguments use the same deterministic lookup as model routing: exact instance ID first, then unique case-insensitive alias, then unique case-insensitive display name. Ambiguous aliases or names fail and identify the matching instance IDs. The former root `auth`, root `model`, and `provider add` forms remain accepted as hidden deprecated compatibility commands for existing automation.
+
+Both `show` commands support table output (the default) and `--output json` for a single detail object. Provider details include available non-secret metadata such as OAuth authorization and token endpoints, public client ID, and the configured API endpoint origin. These are stable endpoints, not temporary login links; unavailable fields are omitted. API keys, client secrets, tokens, OAuth state, and credential-bearing URL components are never shown. If the server is older and does not support metadata inspection, the command warns and retains its existing safe details. Model details reflect the available provider catalog, which may be cached.
+
+New provider instances receive a fixed-length UUID; existing IDs remain unchanged. In the Providers page, select **Edit ID** to change an instance ID. IDs may contain 1–64 ASCII letters, digits, periods, underscores, and hyphens, and must start with a letter or digit. The authenticated API also accepts `PATCH /api/admin/providers/<current-id>/identity` with `{"new_id":"custom-id"}`. If the provider is in use, retry after its requests or authentication finish.
+
+Changing an ID preserves provider credentials, settings, activation, and existing virtual-model upstream references. Update external clients, tool configurations, and saved model selections that explicitly use the old ID; historical metering retains the ID originally recorded.
 
 Selected `start` flags for the server binary:
 
@@ -362,16 +374,17 @@ Selected `start` flags for the server binary:
 |---|---|---|
 | `--port` | `5000` | Server port |
 | `--host` | `127.0.0.1` | Bind address |
-| `--provider` | `github-copilot` | Default provider on startup |
 | `--api-key` | generated if absent | Inbound auth key |
 | `--manual` | `false` | Manual approval mode |
 | `--rate-limit` | `0` | Minimum seconds between requests |
 | `--wait` | `false` | Wait instead of erroring on rate limit |
+| `--max-concurrent` | `0` | Max concurrent in-flight proxy requests (`0` = unlimited) |
 | `--allow-local-endpoints` | `false` | Allow localhost and private OpenAI-compatible upstreams |
 | `--enable-config-edit` | `false` | Enable editing external config files via admin API |
 | `--response-cache-redis-url` | `redis://127.0.0.1:6379/0` | Redis/Valkey URL for exact-response cache storage |
 | `--response-cache-redis-prefix` | `omnillm` | Versioned response-cache key namespace prefix |
 | `--claude-code` | `false` | Print guided Claude Code launch configuration |
+| `--foreground` | `false` | Stay attached to the current terminal |
 
 ## Repository Map
 
@@ -498,7 +511,7 @@ set -a
 source ~/.config/typesafe/env
 set +a
 omnillm provider login --new typesafe
-omnillm provider activate <instance-id>
+omnillm provider enable <instance-id>
 ```
 
 `TYPESAFE_API_KEY` supplies the upstream key; an explicit provider `--api-key`

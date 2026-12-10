@@ -148,7 +148,7 @@ bun run dev
 bun run dev:frontend
 omnillm status
 omnillm restart
-omnillm logs --follow
+omnillm logs
 ```
 
 Make 仅提供 `make build`、`make install`、`make uninstall`、
@@ -288,24 +288,38 @@ OmniLLM 可以统一管理 Claude Code、Codex、Droid、OpenCode、AMP 等工�
 - `/api/admin/settings/log-level`
 - `/api/admin/logs/stream`
 
+新建提供商实例默认使用固定长度的 UUID，已有实例 ID 不会自动改变。可在管理后台的提供商页面选择 **编辑 ID**；新 ID 可使用 1–64 位 ASCII 字母、数字、句点、下划线和连字符，并须以字母或数字开头。已认证的管理 API 也支持 `PATCH /api/admin/providers/<当前ID>/identity`，请求体为 `{"new_id":"custom-id"}`。如果提供商正在使用或认证中，请稍后重试。
+
+更改 ID 会保留提供商凭据、设置、启用状态及现有虚拟模型上游引用。使用旧 ID 的外部客户端、工具配置和已保存模型选择需要手动更新；历史计量记录保留原始 ID。
+
 ## CLI 概览
 
 主二进制 `omnillm` 当前包含：
 
-- `start`
-- `auth`
-- `usage`
-- `check-usage`
-- `sync-names`
-- `debug`
+- `start` / `stop` / `restart`
 - `provider`
-- `model`
 - `virtualmodel`
+- `cache`
 - `config`
 - `settings`
 - `status`
-- `chat`
 - `logs`
+- `usage`
+- `doctor`
+- `debug`
+- `sync-names`
+- `completion`
+
+查看单个提供商或模型的详细信息：
+
+```sh
+omnillm provider show my-google
+omnillm provider model show my-google vendor/model
+omnillm provider model show my-google vendor/model --output json
+```
+
+提供商参数支持实例 ID、别名或显示名称；模型 ID 精确匹配，支持斜杠。
+`show` 默认输出表格，`--output json` 返回单个详情对象。提供商详情会显示可用的非机密信息，例如 OAuth 授权端点、令牌端点、公开客户端 ID 和 API 端点的来源地址。这些是固定端点，不是临时登录链接；不可用的字段会被省略。API 密钥、客户端密钥、令牌、OAuth 状态和 URL 中包含凭据的部分不会显示。如果服务端版本较旧、不支持元数据查询，命令会给出警告并保留原有安全详情。模型详情取自当前可用的提供商目录，可能来自缓存。
 
 服务端二进制常用 `start` 参数：
 
@@ -313,14 +327,15 @@ OmniLLM 可以统一管理 Claude Code、Codex、Droid、OpenCode、AMP 等工�
 |---|---|---|
 | `--port` | `5000` | 服务端口 |
 | `--host` | `127.0.0.1` | 绑定地址 |
-| `--provider` | `github-copilot` | 启动时默认提供商 |
 | `--api-key` | 缺省时自动生成 | 入站认证密钥 |
 | `--manual` | `false` | 手工审批模式 |
 | `--rate-limit` | `0` | 请求最小间隔秒数 |
 | `--wait` | `false` | 限流时等待而不是报错 |
+| `--max-concurrent` | `0` | 最大并发代理请求数（`0` 为不限制） |
 | `--allow-local-endpoints` | `false` | 允许 localhost 和私网 OpenAI 兼容上游 |
 | `--enable-config-edit` | `false` | 允许通过管理 API 编辑外部配置文件 |
 | `--claude-code` | `false` | 输出 Claude Code 的引导配置 |
+| `--foreground` | `false` | 在当前终端前台保持运行 |
 
 ## 仓库结构速览
 
