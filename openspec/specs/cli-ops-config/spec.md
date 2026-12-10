@@ -412,6 +412,21 @@ unless the operator explicitly requests hidden fields.
 - **WHEN** a response-summary event has model and token metadata without HTTP method, path, or status
 - **THEN** formatting preserves existing model aliases and redundant-field suppression without inventing HTTP fields
 
+### Requirement: External database configuration and migration
+The gateway and maintenance commands that open the durable store SHALL accept an explicit PostgreSQL connection through `OMNILLM_DATABASE_URL`. The import command SHALL require an explicit SQLite source path and the configured PostgreSQL target. Reports SHALL contain only non-secret validation and progress information.
+
+#### Scenario: Configure a Kubernetes gateway
+- **WHEN** `OMNILLM_DATABASE_URL` is supplied to the gateway from a Kubernetes Secret
+- **THEN** it uses that external database without printing the connection URL
+
+#### Scenario: No external database configured
+- **WHEN** an existing installation starts without `OMNILLM_DATABASE_URL`
+- **THEN** it continues using its original SQLite store
+
+#### Scenario: Operator runs an import
+- **WHEN** the operator invokes the migration command with a verified SQLite snapshot and an empty PostgreSQL target
+- **THEN** the command reports a verified migration or a non-secret failure and exits nonzero on failure
+
 ### Requirement: Provider and model detail inspection
 The CLI SHALL provide `omnillm provider show <reference>` and `omnillm provider model show <reference> <model-id>` to inspect one configured provider or one of its catalog models. Provider references SHALL use exact instance ID, then unique case-insensitive alias, then unique case-insensitive display name, consistent with provider reference resolution. Model IDs SHALL match exactly, including embedded slashes. Both commands SHALL support table and JSON output. Provider details SHALL include the available ID, type, name, alias, authentication status, activation status, and model counts, together with available allowlisted non-secret authentication and provider metadata, such as a stable authorization endpoint and OAuth client ID. Model details SHALL include available ID, name, enablement, description, token limits, and capabilities. The provider show command MUST omit raw configuration, unknown fields, credentials, and temporary authorization material from both output formats.
 
