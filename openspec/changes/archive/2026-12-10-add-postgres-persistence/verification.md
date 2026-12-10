@@ -1,0 +1,7 @@
+## Verification
+
+- Strict OpenSpec validation and gate, Bun lint/typecheck/tests/build, and Go vet/build/race tests passed. Bun reported 373 passed, 22 skipped, and no failures.
+- `TestPostgresImportAndRuntimeStores` passed against the separate PostgreSQL rehearsal database with TLS hostname verification. It verified rollback after a rejected credential row, populated-target rejection, a preexisting access-token hash and credential value, cache settings, and generated ID continuity.
+- A standalone online snapshot passed SQLite integrity and foreign key checks; the production snapshot was taken again after the old gateway pod stopped. The production importer verified 13 tables, including two provider instances, two provider credential records, two model catalog cache records, two metering records, and one runtime setting. No application access-token rows were present in the source. The original SQLite snapshot and gateway key were retained, and the ingress token was unchanged.
+- The gateway initialized PostgreSQL over TLS and accepted the existing UI token and API key. Explicit, cache-disabled `gpt-6.2-sol` Responses requests each returned HTTP 200 and expected text through the two existing Copilot instances. The temporarily activated instance was restored to its original state.
+- Two identical requests verified a Redis response-cache miss followed by a hit; TTL remained 60 seconds. New request metering was observed in PostgreSQL after cutover.

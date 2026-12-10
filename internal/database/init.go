@@ -29,12 +29,41 @@ func InitializeDatabase(configDir string) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
+	var db *sql.DB
+	var err error
+	if uri := os.Getenv(PostgresURLEnv); uri != "" {
+		db, err = openPostgres(uri)
+		if err == nil {
+			err = initializePostgres(db)
+		}
+		if err == nil {
+			log.Info().Msg("PostgreSQL database initialized")
+		}
+	} else {
+		db, err = openSQLite(configDir)
+	}
+	if err != nil {
+		if db != nil {
+			_ = db.Close()
+		}
+		return err
+	}
+	globalDB = &Database{db: db}
+
+	// Reset in-memory snapshots and start bounded asynchronous DB writers.
+	globalModelResCache = &ModelResolutionCache{}
+	globalModelStateCache = &ModelStateCache{}
+	StartAsyncWorkers()
+	return nil
+}
+
+func openSQLite(configDir string) (*sql.DB, error) {
 	dbPath := filepath.Join(configDir, "database.sqlite")
 	log.Debug().Str("path", dbPath).Msg("Initializing SQLite database")
 
 	db, err := sql.Open("sqlite", sqliteDSN(dbPath))
 	if err != nil {
-		return fmt.Errorf("failed to open database: %w", err)
+		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
 	// WAL mode (already set in DSN) allows concurrent readers + serialized writes.
@@ -44,21 +73,13 @@ func InitializeDatabase(configDir string) error {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	globalDB = &Database{db: db}
-
-	if err := globalDB.createTables(); err != nil {
-		return fmt.Errorf("failed to create tables: %w", err)
+	if err := (&Database{db: db}).createTables(); err != nil {
+		return db, fmt.Errorf("failed to create tables: %w", err)
 	}
 
 	log.Debug().Msg("SQLite database initialized successfully")
 
-	// Start bounded background worker pools for async DB writes.
-	// Also reset the in-memory resolution caches for this DB instance.
-	globalModelResCache = &ModelResolutionCache{}
-	globalModelStateCache = &ModelStateCache{}
-	StartAsyncWorkers()
-
-	return nil
+	return db, nil
 }
 
 // GetDatabase returns the global database instance.
@@ -70,9 +91,9 @@ func GetDatabase() *Database {
 	return globalDB
 }
 
-func (db *Database) createTables() error {
+func baseTables() []string {
 	// Core tables — never modified after creation; schema changes go through migrations below.
-	tables := []string{
+	return []string{
 		// Schema migrations — tracks which migrations have been applied.
 		`CREATE TABLE IF NOT EXISTS schema_migrations (
 			version    INTEGER PRIMARY KEY,
@@ -223,19 +244,15 @@ func (db *Database) createTables() error {
 			created_at    DATETIME NOT NULL DEFAULT (datetime('now'))
 		)`,
 	}
+}
 
-	for _, q := range tables {
-		if _, err := db.db.Exec(q); err != nil {
-			return fmt.Errorf("failed to create table: %w", err)
-		}
-	}
-
+func baseIndexes() []string {
 	// Indexes — IF NOT EXISTS makes these idempotent on every startup.
 	// Note: idx_provider_model_states_instance_id is intentionally absent —
 	// the composite PK (instance_id, model_id) already covers instance_id lookups.
 	// idx_provider_models_cache_cached_at is intentionally absent — TTL checks
 	// always go through the PK; there is no bulk-expiry sweep.
-	indexes := []string{
+	return []string{
 		`CREATE INDEX IF NOT EXISTS idx_provider_instances_provider_id   ON provider_instances (provider_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_provider_instances_priority       ON provider_instances (priority)`,
 		`CREATE INDEX IF NOT EXISTS idx_provider_instances_activated      ON provider_instances (activated)`,
@@ -251,8 +268,15 @@ func (db *Database) createTables() error {
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_model_created_at     ON request_logs (model_id, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_provider_created_at  ON request_logs (provider_id, created_at)`,
 	}
+}
 
-	for _, q := range indexes {
+func (db *Database) createTables() error {
+	for _, q := range baseTables() {
+		if _, err := db.db.Exec(q); err != nil {
+			return fmt.Errorf("failed to create table: %w", err)
+		}
+	}
+	for _, q := range baseIndexes() {
 		if _, err := db.db.Exec(q); err != nil {
 			return fmt.Errorf("failed to create index: %w", err)
 		}

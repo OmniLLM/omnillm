@@ -49,10 +49,12 @@ func configureRootCommand() {
 	commands.StartCmd.GroupID = "server"
 	commands.StopCmd.GroupID = "server"
 	commands.RestartCmd.GroupID = "server"
+	commands.MigrateDatabaseCmd.GroupID = "server"
 	rootCmd.AddCommand(commands.StartCmd)
 	rootCmd.AddCommand(commands.StopCmd)
 	rootCmd.AddCommand(commands.RestartCmd)
 	rootCmd.AddCommand(commands.ServeChildCmd)
+	rootCmd.AddCommand(commands.MigrateDatabaseCmd)
 
 	// Providers
 	commands.AuthCmd.GroupID = "providers"

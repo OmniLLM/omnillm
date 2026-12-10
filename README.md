@@ -194,7 +194,7 @@ OmniLLM provides an optional exact-input response cache for non-streaming and st
 - A hit replays the previously stored canonical model result without another upstream inference. For stochastic requests, this means a prior random result may be returned again during the TTL; enable the cache only where that replay behavior is acceptable.
 - Replay preserves canonical content and tool-call semantics, not the original HTTP bytes, SSE chunk boundaries, or event timing. OmniLLM serializes the stored canonical response into the current caller's API dialect and streaming mode.
 
-Enabled state and TTL remain in the durable SQLite runtime configuration store and are read live per request. Canonical response payloads and hit counters live only in a separately supplied Redis or Valkey service:
+Enabled state and TTL remain in the durable runtime configuration store and are read live per request. Canonical response payloads and hit counters live only in a separately supplied Redis or Valkey service:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -383,7 +383,7 @@ Selected `start` flags for the server binary:
 | `internal/providers/` | provider implementations and adapters |
 | `internal/cif/` | Canonical Intermediate Format types |
 | `internal/serialization/` | response serialization back to client formats |
-| `internal/database/` | SQLite-backed persistence |
+| `internal/database/` | SQLite and optional PostgreSQL persistence |
 | `frontend/` | React 19 + Vite admin frontend source |
 | `pages/admin/` | built admin frontend served by the Go runtime |
 | `tests/` | Bun-driven tests for API, frontend, and browser-facing behavior |
@@ -409,6 +409,12 @@ Back-end stack:
 - zerolog
 - modernc.org/sqlite for durable state
 - Redis/Valkey (optional) for exact-response cache acceleration
+
+### External database and migration
+
+OmniLLM uses SQLite by default. To use PostgreSQL, set `OMNILLM_DATABASE_URL` to a connection URL for a dedicated database. Supply the URL through a secret and use TLS with `sslmode=verify-full` for a network deployment. An invalid or unavailable configured PostgreSQL database prevents startup rather than opening a fallback SQLite database.
+
+To move an existing deployment, stop writes and take a verified, standalone schema-version-17 SQLite backup. With `OMNILLM_DATABASE_URL` set to the empty PostgreSQL target, run `omnillm migrate-database /path/to/database.sqlite`. The command validates the source and verifies imported rows in one destination transaction. Reuse the original configuration directory and API key; the file-backed key is separate from the database. Keep the original SQLite backup for recovery, and use PostgreSQL backups after the gateway starts writing to it.
 
 Front-end stack:
 
