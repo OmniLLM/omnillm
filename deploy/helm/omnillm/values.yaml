@@ -4,6 +4,7 @@ node: ""
 storageClass: ""
 gateway:
   enabled: false
+  uiAuthMiddleware: ""
   name: ""
   namespace: ""
   traefikInstance: ""

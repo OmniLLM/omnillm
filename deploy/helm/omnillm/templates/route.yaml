@@ -46,6 +46,6 @@ spec:
     - matches: [{path: {type: PathPrefix, value: /}}]
       filters:
         - *headers
-        - {type: ExtensionRef, extensionRef: {group: traefik.io, kind: Middleware, name: ui-login}}
+        - {type: ExtensionRef, extensionRef: {group: traefik.io, kind: Middleware, name: {{ default "ui-login" .Values.gateway.uiAuthMiddleware | quote }}}}
       backendRefs: *backend
 {{- end }}
