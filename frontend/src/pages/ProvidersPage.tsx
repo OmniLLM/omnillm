@@ -8,6 +8,8 @@ import {
   authAndCreateProvider,
   authProvider,
   cancelAuth,
+  copilotRecoveryRequest,
+  startCopilotRecovery,
   changeProviderIdentity,
   deactivateProvider,
   deleteProvider,
@@ -48,6 +50,10 @@ import {
   PROVIDER_TYPES as PROVIDER_TYPE_IDS,
   TYPE_NAMES,
 } from "@/pages/providers/constants/providerRegistry"
+import {
+  providerAuthPresentation,
+  recoverCopilot,
+} from "@/pages/providers/copilotRecovery"
 
 import { TypeSafeForm } from "../components/TypeSafeForm"
 
@@ -1369,10 +1375,10 @@ function _ModelsDialog({
                     try {
                       const resp = await refreshProviderModels(provider.id)
                       setModels(resp?.models ?? [])
-                      onModelsChanged?.()
                     } catch (e) {
                       setError(e instanceof Error ? e.message : String(e))
                     } finally {
+                      onModelsChanged?.()
                       setLoading(false)
                     }
                   }}
@@ -2183,10 +2189,10 @@ function ModelsMenuItem({
                     try {
                       const resp = await refreshProviderModels(provider.id)
                       setModels(resp?.models ?? [])
-                      onModelsChanged?.()
                     } catch (e) {
                       setError(e instanceof Error ? e.message : String(e))
                     } finally {
+                      onModelsChanged?.()
                       setLoading(false)
                     }
                   }}
@@ -2844,6 +2850,61 @@ function ProviderCard({
   const { t } = useTranslation("providers")
   const confirm = useConfirm()
   const [showAuthForm, setShowAuthForm] = useState(false)
+  const recovery = useRef<AbortController | null>(null)
+  const authPresentation = providerAuthPresentation(provider)
+  const [recovering, setRecovering] = useState(false)
+  const [device, setDevice] = useState<{ url: string; code: string } | null>(
+    null,
+  )
+  const [recoveryMessage, setRecoveryMessage] = useState("")
+  const [retryModels, setRetryModels] = useState(false)
+  useEffect(() => () => recovery.current?.abort(), [])
+
+  const reauthorize = async () => {
+    if (recovery.current) return
+    const controller = new AbortController()
+    recovery.current = controller
+    setShowAuthForm(false)
+    setRecovering(true)
+    setRetryModels(false)
+    setRecoveryMessage("Starting GitHub login…")
+    try {
+      const outcome = await recoverCopilot(provider.id, controller.signal, {
+        start: startCopilotRecovery,
+        request: copilotRecoveryRequest,
+        refresh: refreshProviderModels,
+        instructions: (url, code) => {
+          setDevice({ url, code })
+          setRecoveryMessage(
+            `Sign in to GitHub for ${provider.name} and enter this code:`,
+          )
+        },
+        confirm: (login) =>
+          confirm({
+            title: "Confirm GitHub account",
+            message: `Use @${login} for ${provider.name} (${provider.id})? This provider has no saved GitHub account ID.`,
+            confirmLabel: "Use this account",
+          }),
+      })
+      setRetryModels(outcome === "refresh_failed")
+      setRecoveryMessage(
+        outcome === "refresh_failed" ? "Signed in. Model refresh failed."
+        : outcome === "complete" ? "GitHub sign-in complete. Models refreshed."
+        : "GitHub login canceled.",
+      )
+    } catch (error) {
+      setRecoveryMessage(
+        error instanceof Error ?
+          error.message
+        : "GitHub login failed. Try again.",
+      )
+    } finally {
+      if (recovery.current === controller) recovery.current = null
+      setRecovering(false)
+      setDevice(null)
+      onModelsChanged()
+    }
+  }
   const [editingName, setEditingName] = useState(false)
   const [nameInput, setNameInput] = useState(provider.name)
   const nameInputRef = useRef<HTMLInputElement>(null)
@@ -3140,7 +3201,11 @@ function ProviderCard({
                 #{priorityIndex + 1}
               </div>
             )}
-            {provider.isActive ?
+            {authPresentation.status === "Re-auth required" ?
+              <span role="status" style={{ color: "var(--color-red)" }}>
+                {authPresentation.status}
+              </span>
+            : authPresentation.status === "Active" ?
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <div className="status-dot status-dot-active" />
                 <span
@@ -3280,12 +3345,21 @@ function ProviderCard({
           }
 
           {/* Inline action buttons */}
+          {provider.type === "github-copilot" && (
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={isFlowRunning || recovering}
+              onClick={reauthorize}
+            >
+              Re-authorize
+            </button>
+          )}
           <button
             className="btn btn-ghost btn-sm"
-            disabled={isFlowRunning}
+            disabled={isFlowRunning || recovering}
             onClick={() => setShowAuthForm((v) => !v)}
           >
-            {showAuthForm ? "Close" : "Authorize"}
+            {showAuthForm ? "Close" : authPresentation.manualAction}
           </button>
           <ModelsMenuItem
             provider={provider}
@@ -3318,6 +3392,58 @@ function ProviderCard({
         </p>
       )}
       {/* Auth form inlined */}
+      {recoveryMessage && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 10,
+            marginTop: 12,
+          }}
+        >
+          {recoveryMessage}
+          {device && (
+            <>
+              <code>{device.code}</code>
+              <a href={device.url} target="_blank" rel="noreferrer">
+                Open GitHub
+              </a>
+            </>
+          )}
+          {recovering && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => recovery.current?.abort()}
+            >
+              Cancel
+            </button>
+          )}
+          {retryModels && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={async () => {
+                try {
+                  await refreshProviderModels(provider.id)
+                  setRetryModels(false)
+                  setRecoveryMessage("Models refreshed.")
+                } catch (error) {
+                  setRecoveryMessage(
+                    error instanceof Error ?
+                      error.message
+                    : "Model refresh failed.",
+                  )
+                } finally {
+                  onModelsChanged()
+                }
+              }}
+            >
+              Retry refresh
+            </button>
+          )}
+        </div>
+      )}
       {showAuthForm && (
         <div
           style={{
@@ -5027,6 +5153,16 @@ export function ProvidersPage({ showToast }: ProvidersPageProps) {
       const result = await authProvider(id, body)
       if (result.success) {
         showToast("Authentication successful")
+        if (providers.some((p) => p.id === id && p.type === "github-copilot")) {
+          try {
+            await refreshProviderModels(id)
+          } catch {
+            showToast(
+              "Signed in. Model refresh failed. Retry in Models.",
+              "error",
+            )
+          }
+        }
         await load()
       } else if (result.requiresAuth) {
         showToast("Follow the auth instructions above")

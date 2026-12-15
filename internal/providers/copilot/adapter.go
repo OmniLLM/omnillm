@@ -354,6 +354,8 @@ func (a *CopilotAdapter) shouldRetryAfterAuthError(request *cif.CanonicalRequest
 		return false
 	}
 
+	a.provider.mu.RLock()
+	defer a.provider.mu.RUnlock()
 	return apiErr != nil && apiErr.IsAuthenticationError() && a.provider.githubToken != ""
 }
 

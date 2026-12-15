@@ -9,6 +9,7 @@ func SetupAdminRoutes(router *gin.RouterGroup, port int) {
 	router.GET("/providers", handleGetProviders)
 	router.POST("/providers/login", handleProviderLogin)
 	router.GET("/providers/login/:flow_id", handleProviderLoginStatus)
+	router.POST("/providers/login/:flow_id/confirm", handleCopilotRecoveryConfirm)
 	router.DELETE("/providers/login/:flow_id", handleProviderLoginCancel)
 	router.POST("/providers/switch", handleSwitchProvider)
 	router.GET("/providers/priorities", handleGetProviderPriorities)

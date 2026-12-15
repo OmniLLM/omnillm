@@ -44,11 +44,12 @@ func (p *GitHubCopilotProvider) SetInstanceID(newID string) { p.instanceID = new
 func (p *GitHubCopilotProvider) CloneForIdentity(instanceID string) *GitHubCopilotProvider {
 	p.mu.RLock()
 	clone := &GitHubCopilotProvider{
-		id:           p.id,
-		instanceID:   instanceID,
-		name:         p.name,
-		token:        p.token,
-		githubToken:  p.githubToken,
+		id:          p.id,
+		instanceID:  instanceID,
+		name:        p.name,
+		token:       p.token,
+		githubToken: p.githubToken,
+		accountID:   p.accountID, rejected: p.rejected, login: p.login,
 		expiresAt:    p.expiresAt,
 		baseURL:      p.baseURL,
 		tokenFetcher: p.tokenFetcher,
@@ -61,7 +62,11 @@ func (p *GitHubCopilotProvider) CloneForIdentity(instanceID string) *GitHubCopil
 }
 
 // GetBaseURL returns the configured upstream base URL for Copilot API calls.
-func (p *GitHubCopilotProvider) GetBaseURL() string { return p.baseURL }
+func (p *GitHubCopilotProvider) GetBaseURL() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.baseURL
+}
 
 // IsResponsesOnlyModel reports whether the given Copilot model is known to
 // require the /responses endpoint and cannot be served via /chat/completions.
