@@ -1,0 +1,186 @@
+{{- if .Values.manageNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Release.Namespace | quote }}
+  annotations: {argocd.argoproj.io/sync-options: "Prune=false,Delete=false"}
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: port-forward-only
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector: {{ if .Values.manageNamespace }}{}{{ else }}{matchLabels: {app.kubernetes.io/name: omnillm}}{{ end }}
+  policyTypes: [Ingress]
+  ingress: []
+---
+{{- if .Values.gateway.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-traefik
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: omnillm
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.gateway.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ required "gateway.traefikInstance required" .Values.gateway.traefikInstance | quote }}
+              app.kubernetes.io/name: traefik
+      ports:
+        - {protocol: TCP, port: 5002}
+---
+{{- end }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omnillm-home
+  annotations: {argocd.argoproj.io/sync-options: "Prune=false,Delete=false"}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+{{- if .Values.storageClass }}
+  storageClassName: {{ .Values.storageClass | quote }}
+{{- end }}
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.app.homeSize | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omnillm
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: omnillm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: omnillm
+    spec:
+{{- if .Values.node }}
+      nodeSelector:
+        kubernetes.io/hostname: {{ .Values.node | quote }}
+{{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if .Values.gateway.portalNavigation }}
+      {{- if or (not .Values.gateway.enabled) (not .Values.gateway.uiAuthMiddleware) (not (regexMatch "^[a-z0-9][a-z0-9.-]*[a-z0-9]$" .Values.gateway.hostname)) }}
+      {{- fail "portalNavigation requires a Gateway hostname and external UI authentication middleware" }}
+      {{- end }}
+      initContainers:
+        - name: portal-navigation
+          image: {{ .Values.gateway.viewImage | quote }}
+          command: [python, -B, -c]
+          args:
+            - |
+              from pathlib import Path
+              html = Path('/image/app/pages/admin/index.html').read_text()
+              if '</body>' not in html:
+                  raise RuntimeError('Missing admin entrypoint')
+              links = '''<nav aria-label="Lab account" style="position:fixed;bottom:12px;right:16px;z-index:1199;display:flex;gap:14px;padding:8px 14px;border-radius:18px;background:#142e47;color:white;font:500 14px system-ui;box-shadow:0 2px 8px #142e4733">
+              <a style="color:#76e4d1" href="https://{{ .Values.gateway.hostname }}/apps/">Applications</a>
+              <a style="color:white" href="https://{{ .Values.gateway.hostname }}/apps/logout">Sign out</a></nav>'''
+              Path('/view/index.html').write_text(html.replace('</body>', links + '</body>', 1))
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: packaged-ui, mountPath: /image, readOnly: true}
+            - {name: portal-ui, mountPath: /view}
+      {{- end }}
+      containers:
+        - name: omnillm
+          image: {{ .Values.app.image | quote }}
+          imagePullPolicy: {{ .Values.app.imagePullPolicy }}
+          workingDir: /app
+          command: [/app/omnillm]
+          args: [start, --foreground, --host, 0.0.0.0, --port, '5002']
+          env:
+            - name: HOME
+              value: /data
+            - name: HTTPS_PROXY
+              value: {{ .Values.app.httpsProxy | quote }}
+            - name: NO_PROXY
+              value: {{ .Values.app.noProxy | quote }}
+{{- if .Values.redis.enabled }}
+            - name: OMNILLM_RESPONSE_CACHE_REDIS_URL
+              valueFrom:
+                secretKeyRef: {name: omnillm-redis-auth, key: url}
+{{- end }}
+{{- if .Values.postgres.enabled }}
+            - name: OMNILLM_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: omnillm-postgres-app, key: url}
+{{- end }}
+          ports:
+            - name: http
+              containerPort: 5002
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            {{- if .Values.gateway.portalNavigation }}
+            - {name: portal-ui, mountPath: /app/pages/admin/index.html, subPath: index.html, readOnly: true}
+            {{- end }}
+            - {name: home, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+{{- if .Values.postgres.enabled }}
+            - {name: postgres-trust, mountPath: /run/postgres-trust, readOnly: true}
+{{- end }}
+      volumes:
+        {{- if .Values.gateway.portalNavigation }}
+        - name: packaged-ui
+          image: {reference: {{ .Values.app.image | quote }}, pullPolicy: {{ .Values.app.imagePullPolicy }}}
+        - {name: portal-ui, emptyDir: {sizeLimit: 1Mi}}
+        {{- end }}
+        - name: home
+          persistentVolumeClaim:
+            claimName: omnillm-home
+        - name: tmp
+          emptyDir: {}
+{{- if .Values.postgres.enabled }}
+        - name: postgres-trust
+          secret:
+            secretName: omnillm-postgres-tls
+            items: [{key: ca.crt, path: ca.crt}]
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omnillm
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  selector:
+    app.kubernetes.io/name: omnillm
+  ports:
+    - {name: http, port: 5002, targetPort: http}

@@ -1,0 +1,154 @@
+{{- if .Values.postgres.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: omnillm-postgres-config, namespace: {{ .Release.Namespace | quote }}}
+data:
+  pg_hba.conf: |
+    local   all   all        scram-sha-256
+    hostssl all   omnillm    all    scram-sha-256
+    hostssl omnillm grafana_omnillm_reader all scram-sha-256
+  01-application.sh: |
+    #!/bin/sh
+    set -eu
+    app_password=$(cat /run/postgres-app/password)
+    export app_password
+    PGPASSWORD=$(cat /run/postgres-admin/password) psql --no-password --set=ON_ERROR_STOP=1 --username=postgres --dbname=postgres <<'SQL'
+    \getenv app_password app_password
+    SET log_min_error_statement = 'panic';
+    CREATE ROLE omnillm LOGIN PASSWORD :'app_password';
+    CREATE DATABASE omnillm OWNER omnillm;
+    REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+    REVOKE CONNECT ON DATABASE omnillm FROM PUBLIC;
+    SQL
+---
+apiVersion: v1
+kind: Service
+metadata: {name: omnillm-postgres, namespace: {{ .Release.Namespace | quote }}}
+spec:
+  selector: {app.kubernetes.io/name: omnillm-postgres}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: omnillm-postgres-clients, namespace: {{ .Release.Namespace | quote }}}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: omnillm-postgres}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [omnillm, omnillm-db-import]
+      ports:
+        - {protocol: TCP, port: 5432}
+{{- if .Values.postgres.reportingNamespace }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.postgres.reportingNamespace | quote }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/instance: grafana, app.kubernetes.io/name: grafana}
+      ports:
+        - {protocol: TCP, port: 5432}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: omnillm-postgres, namespace: {{ .Release.Namespace | quote }}}
+spec:
+  serviceName: omnillm-postgres
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: omnillm-postgres}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: omnillm-postgres}
+    spec:
+{{- if .Values.node }}
+      nodeSelector: {kubernetes.io/hostname: {{ .Values.node | quote }}}
+{{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        # The node's default containerd AppArmor profile blocks PostgreSQL
+        # worker-to-worker signals on this Ubuntu kernel.
+        appArmorProfile: {type: Unconfined}
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image | quote }}
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/run/postgres-tls/tls.crt
+            - -c
+            - ssl_key_file=/run/postgres-tls/tls.key
+            - -c
+            - hba_file=/run/postgres-config/pg_hba.conf
+            - -c
+            - log_error_verbosity=terse
+            - -c
+            - log_min_error_statement=panic
+          env:
+            - {name: PGDATA, value: /var/lib/postgresql/pgdata}
+            - {name: POSTGRES_PASSWORD_FILE, value: /run/postgres-admin/password}
+            - {name: POSTGRES_INITDB_ARGS, value: '--data-checksums'}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            tcpSocket: {port: postgres}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql}
+            - {name: tls, mountPath: /run/postgres-tls, readOnly: true}
+            - {name: admin, mountPath: /run/postgres-admin, readOnly: true}
+            - {name: app, mountPath: /run/postgres-app, readOnly: true}
+            - {name: config, mountPath: /run/postgres-config, readOnly: true}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+      volumes:
+        - name: tls
+          secret: {secretName: omnillm-postgres-tls, defaultMode: 0440}
+        - name: admin
+          secret: {secretName: omnillm-postgres-admin, defaultMode: 0440}
+        - name: app
+          secret:
+            secretName: omnillm-postgres-app
+            defaultMode: 0440
+            items: [{key: password, path: password}]
+        - name: config
+          configMap:
+            name: omnillm-postgres-config
+            items: [{key: pg_hba.conf, path: pg_hba.conf}]
+        - name: init
+          configMap:
+            name: omnillm-postgres-config
+            defaultMode: 0555
+            items: [{key: 01-application.sh, path: 01-application.sh}]
+  volumeClaimTemplates:
+    # Match the API-defaulted immutable template, including its initial status.
+    # This status is on the template, not on the bound data PVC.
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata: {name: data}
+      status: {phase: Pending}
+      spec:
+        volumeMode: Filesystem
+{{- if .Values.storageClass }}
+        storageClassName: {{ .Values.storageClass | quote }}
+{{- end }}
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: {{ .Values.postgres.storage | quote }}}
+{{- end }}
