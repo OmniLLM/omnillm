@@ -84,6 +84,29 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      {{- if .Values.gateway.portalNavigation }}
+      {{- if or (not .Values.gateway.enabled) (not .Values.gateway.uiAuthMiddleware) (not (regexMatch "^[a-z0-9][a-z0-9.-]*[a-z0-9]$" .Values.gateway.hostname)) }}
+      {{- fail "portalNavigation requires a Gateway hostname and external UI authentication middleware" }}
+      {{- end }}
+      initContainers:
+        - name: portal-navigation
+          image: {{ .Values.gateway.viewImage | quote }}
+          command: [python, -B, -c]
+          args:
+            - |
+              from pathlib import Path
+              html = Path('/image/app/pages/admin/index.html').read_text()
+              if '</body>' not in html:
+                  raise RuntimeError('Missing admin entrypoint')
+              links = '''<nav aria-label="Lab account" style="position:fixed;bottom:12px;right:16px;z-index:1199;display:flex;gap:14px;padding:8px 14px;border-radius:18px;background:#142e47;color:white;font:500 14px system-ui;box-shadow:0 2px 8px #142e4733">
+              <a style="color:#76e4d1" href="https://{{ .Values.gateway.hostname }}/apps/">Applications</a>
+              <a style="color:white" href="https://{{ .Values.gateway.hostname }}/apps/logout">Sign out</a></nav>'''
+              Path('/view/index.html').write_text(html.replace('</body>', links + '</body>', 1))
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: packaged-ui, mountPath: /image, readOnly: true}
+            - {name: portal-ui, mountPath: /view}
+      {{- end }}
       containers:
         - name: omnillm
           image: {{ .Values.app.image | quote }}
@@ -125,12 +148,20 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
+            {{- if .Values.gateway.portalNavigation }}
+            - {name: portal-ui, mountPath: /app/pages/admin/index.html, subPath: index.html, readOnly: true}
+            {{- end }}
             - {name: home, mountPath: /data}
             - {name: tmp, mountPath: /tmp}
 {{- if .Values.postgres.enabled }}
             - {name: postgres-trust, mountPath: /run/postgres-trust, readOnly: true}
 {{- end }}
       volumes:
+        {{- if .Values.gateway.portalNavigation }}
+        - name: packaged-ui
+          image: {reference: {{ .Values.app.image | quote }}, pullPolicy: {{ .Values.app.imagePullPolicy }}}
+        - {name: portal-ui, emptyDir: {sizeLimit: 1Mi}}
+        {{- end }}
         - name: home
           persistentVolumeClaim:
             claimName: omnillm-home
