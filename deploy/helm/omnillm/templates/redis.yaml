@@ -1,0 +1,84 @@
+{{- if .Values.redis.enabled }}
+apiVersion: v1
+kind: Service
+metadata: {name: omnillm-redis, namespace: {{ .Release.Namespace | quote }}}
+spec:
+  selector: {app.kubernetes.io/name: omnillm-redis}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: omnillm-redis-clients, namespace: {{ .Release.Namespace | quote }}}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: omnillm-redis}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: omnillm}
+      ports:
+        - {protocol: TCP, port: 6379}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: omnillm-redis, namespace: {{ .Release.Namespace | quote }}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: omnillm-redis}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: omnillm-redis}
+    spec:
+{{- if .Values.node }}
+      nodeSelector: {kubernetes.io/hostname: {{ .Values.node | quote }}}
+{{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image | quote }}
+          command: [redis-server]
+          args:
+            - --aclfile
+            - /run/redis-auth/users.acl
+            - --save
+            - ''
+            - --appendonly
+            - 'no'
+            - --maxmemory
+            - 128mb
+            - --maxmemory-policy
+            - allkeys-lru
+          ports:
+            - {name: redis, containerPort: 6379}
+          readinessProbe:
+            tcpSocket: {port: redis}
+          livenessProbe:
+            tcpSocket: {port: redis}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: auth, mountPath: /run/redis-auth, readOnly: true}
+      volumes:
+        - name: auth
+          secret:
+            secretName: omnillm-redis-auth
+            defaultMode: 0440
+            items:
+              - {key: users.acl, path: users.acl}
+{{- end }}
