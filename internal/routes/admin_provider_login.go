@@ -19,6 +19,7 @@ import (
 )
 
 type providerLoginFlow struct {
+	Recovery   *copilotRecovery
 	Kind       string
 	ProviderID string
 	IsNew      bool
@@ -127,6 +128,10 @@ func handleProviderLogin(c *gin.Context) {
 	delete(req, "type")
 	delete(req, "provider")
 	delete(req, "subject")
+	if !isNew && typeName == "github-copilot" && req["method"] == "oauth" {
+		startCopilotRecovery(c, providerID)
+		return
+	}
 	if typeName == "openai" || typeName == "antigravity" {
 		req["provider_id"] = providerID
 		handler := handleOpenAIStartOAuth
@@ -207,6 +212,13 @@ func handleProviderLoginStatus(c *gin.Context) {
 
 	status, errorMessage := "pending", ""
 	switch flow.Kind {
+	case "copilot-recovery":
+		activeAuthFlowMu.RLock()
+		r := flow.Recovery
+		status, errorMessage, login := r.status, r.message, r.login
+		activeAuthFlowMu.RUnlock()
+		c.JSON(200, gin.H{"status": status, "error": errorMessage, "login": login, "provider_id": flow.ProviderID, "is_new": false})
+		return
 	case "device":
 		activeAuthFlowMu.RLock()
 		if activeAuthFlow != nil && (activeAuthFlow.ProviderID == flow.ProviderID || flow.ProviderID == "") {
@@ -253,7 +265,16 @@ func handleProviderLoginCancel(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"status": "expired", "error": "login flow not found or expired"})
 		return
 	}
-	if flow.Kind == "device" {
+	if flow.Recovery != nil {
+		activeAuthFlowMu.Lock()
+		if currentRecovery != flow.Recovery {
+			activeAuthFlowMu.Unlock()
+			c.JSON(409, gin.H{"error": "Login already finished"})
+			return
+		}
+		flow.Recovery.finish("canceled", "")
+		activeAuthFlowMu.Unlock()
+	} else if flow.Kind == "device" {
 		activeAuthFlowMu.Lock()
 		if activeAuthFlow != nil && (flow.ProviderID == "" || activeAuthFlow.ProviderID == flow.ProviderID) {
 			if activeAuthFlow.cancelFn != nil {

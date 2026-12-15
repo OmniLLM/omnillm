@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -186,6 +187,8 @@ func waitForDevicePoll(ctx context.Context, interval time.Duration) bool {
 	}
 }
 
+var ErrCredentialsRejected = errors.New("GitHub rejected the credential. Re-authorize GitHub Copilot")
+
 // GetCopilotToken exchanges a GitHub access token for a short-lived Copilot API token
 func GetCopilotToken(githubToken string) (*CopilotTokenResponse, error) {
 	req, err := http.NewRequest("GET", GitHubAPIBaseURL+"/copilot_internal/v2/token", nil)
@@ -209,8 +212,10 @@ func GetCopilotToken(githubToken string) (*CopilotTokenResponse, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("copilot token request failed with status %d: %s", resp.StatusCode, string(respBody))
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, ErrCredentialsRejected
+		}
+		return nil, fmt.Errorf("copilot token request failed with status %d", resp.StatusCode)
 	}
 
 	var result CopilotTokenResponse

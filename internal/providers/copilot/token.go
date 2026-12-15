@@ -2,6 +2,7 @@ package copilot
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,24 +18,41 @@ import (
 func (p *GitHubCopilotProvider) SetGitHubToken(token string) {
 	p.mu.Lock()
 	p.githubToken = token
+	p.generation++
+	p.rejected = false
 	catalogstate.Invalidate(p.instanceID)
 	p.mu.Unlock()
 }
 
 func (p *GitHubCopilotProvider) GetToken() string {
+	token, _ := p.currentToken()
+	return token
+}
+
+func (p *GitHubCopilotProvider) ReauthRequired() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.rejected
+}
+
+func (p *GitHubCopilotProvider) currentToken() (string, error) {
 	p.mu.RLock()
 	githubToken := p.githubToken
 	token := p.token
 	expiresAt := p.expiresAt
+	rejected := p.rejected
 	p.mu.RUnlock()
 
 	if githubToken == "" {
-		return token
+		if expiresAt > 0 && time.Now().Unix() >= expiresAt {
+			return "", errors.New("Copilot token expired")
+		}
+		return token, nil
 	}
 
-	needsRefresh := token == "" || expiresAt == 0 || time.Now().Unix() > expiresAt-300
+	needsRefresh := rejected || token == "" || expiresAt == 0 || time.Now().Unix() > expiresAt-300
 	if !needsRefresh {
-		return token
+		return token, nil
 	}
 
 	var refreshStart time.Time
@@ -42,7 +60,14 @@ func (p *GitHubCopilotProvider) GetToken() string {
 		refreshStart = time.Now()
 	}
 	if err := p.RefreshToken(); err != nil {
-		log.Warn().Err(err).Msg("Failed to auto-refresh Copilot token")
+		log.Warn().Err(err).Str("provider", p.instanceID).Msg("Failed to auto-refresh Copilot token")
+		if errors.Is(err, ghservice.ErrCredentialsRejected) {
+			return "", ghservice.ErrCredentialsRejected
+		}
+		if expiresAt <= time.Now().Unix() {
+			token = ""
+		}
+		return token, errors.New("Copilot token renewal temporarily unavailable; retry later")
 	}
 	if debugEnabled() {
 		log.Debug().
@@ -55,13 +80,14 @@ func (p *GitHubCopilotProvider) GetToken() string {
 	p.mu.RLock()
 	token = p.token
 	p.mu.RUnlock()
-	return token
+	return token, nil
 }
 
 func (p *GitHubCopilotProvider) RefreshToken() error {
 	p.mu.RLock()
 	githubToken := p.githubToken
 	fetcher := p.tokenFetcher
+	generation := p.generation
 	instanceID := p.instanceID
 	p.mu.RUnlock()
 
@@ -76,9 +102,14 @@ func (p *GitHubCopilotProvider) RefreshToken() error {
 	// Collapse concurrent refreshes into a single upstream exchange
 	// (thundering-herd protection): when many requests find the token expired
 	// at once, only one performs the exchange and the rest wait for its result.
-	_, err, _ := p.refreshGroup.Do(instanceID, func() (interface{}, error) {
+	_, err, _ := p.refreshGroup.Do(fmt.Sprintf("%s:%d", instanceID, generation), func() (interface{}, error) {
 		copilotToken, err := fetcher(githubToken)
 		if err != nil {
+			p.mu.Lock()
+			if p.generation == generation && errors.Is(err, ghservice.ErrCredentialsRejected) {
+				p.rejected = true
+			}
+			p.mu.Unlock()
 			return nil, fmt.Errorf("failed to refresh Copilot token: %w", err)
 		}
 
@@ -89,6 +120,11 @@ func (p *GitHubCopilotProvider) RefreshToken() error {
 		// route correctly instead of hitting the hardcoded public host and
 		// failing every request.
 		p.mu.Lock()
+		if generation != p.generation {
+			p.mu.Unlock()
+			return nil, errors.New("Copilot credentials changed")
+		}
+		p.rejected = false
 		p.token = copilotToken.Token
 		p.expiresAt = copilotToken.ExpiresAt
 		oldBaseURL := p.baseURL
@@ -130,6 +166,7 @@ func (p *GitHubCopilotProvider) LoadFromDB() error {
 		return fmt.Errorf("failed to parse token data: %w", err)
 	}
 
+	p.accountID, _ = tokenData["github_account_id"].(string)
 	if gt, ok := tokenData["github_token"].(string); ok {
 		p.githubToken = gt
 	}
@@ -161,12 +198,15 @@ func (p *GitHubCopilotProvider) LoadFromDB() error {
 
 // SaveToDB saves the GitHub OAuth token and Copilot API token to database
 func (p *GitHubCopilotProvider) SaveToDB() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	tokenStore := database.NewTokenStore()
 	tokenData := map[string]interface{}{
-		"github_token":  p.githubToken,
-		"copilot_token": p.token,
-		"expires_at":    p.expiresAt,
-		"name":          p.name,
+		"github_token":      p.githubToken,
+		"github_account_id": p.accountID,
+		"copilot_token":     p.token,
+		"expires_at":        p.expiresAt,
+		"name":              p.name,
 	}
 
 	return tokenStore.Save(p.instanceID, tokenData)
