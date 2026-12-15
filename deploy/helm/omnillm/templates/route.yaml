@@ -1,0 +1,51 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: ui-login
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  basicAuth:
+    secret: omnillm-ui-login
+    realm: OmniLLM admin
+    removeHeader: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: ui-headers
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  headers:
+    frameDeny: true
+    referrerPolicy: no-referrer
+    customResponseHeaders:
+      Cache-Control: private, no-store
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: omnillm
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  parentRefs: [{group: gateway.networking.k8s.io, kind: Gateway, name: {{ required "gateway.name required" .Values.gateway.name | quote }}, namespace: {{ required "gateway.namespace required" .Values.gateway.namespace | quote }}, sectionName: omnillm}]
+  hostnames: [{{ required "gateway.hostname required" .Values.gateway.hostname | quote }}]
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /v1}
+        - path: {type: Exact, value: /models}
+        - path: {type: Exact, value: /models/metadata}
+        - path: {type: Exact, value: /chat/completions}
+        - path: {type: Exact, value: /embeddings}
+        - path: {type: Exact, value: /usage}
+        - path: {type: Exact, value: /token}
+        - path: {type: PathPrefix, value: /api/admin}
+          headers: [{name: Authorization, type: RegularExpression, value: '(?i)^Bearer .+'}]
+      filters: [&headers {type: ExtensionRef, extensionRef: {group: traefik.io, kind: Middleware, name: ui-headers}}]
+      backendRefs: &backend [{group: '', kind: Service, weight: 1, name: omnillm, port: 5002}]
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      filters:
+        - *headers
+        - {type: ExtensionRef, extensionRef: {group: traefik.io, kind: Middleware, name: {{ default "ui-login" .Values.gateway.uiAuthMiddleware | quote }}}}
+      backendRefs: *backend
+{{- end }}

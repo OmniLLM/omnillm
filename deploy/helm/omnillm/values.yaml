@@ -1,0 +1,27 @@
+# Use a dedicated namespace; resource names are stable for upgrades.
+manageNamespace: false
+node: ""
+storageClass: ""
+gateway:
+  portalNavigation: false
+  viewImage: public.ecr.aws/docker/library/python:3.13-slim-bookworm
+  enabled: false
+  uiAuthMiddleware: ""
+  name: ""
+  namespace: ""
+  traefikInstance: ""
+  hostname: ""
+app:
+  image: omnillm:local
+  imagePullPolicy: IfNotPresent
+  homeSize: 2Gi
+  httpsProxy: ""
+  noProxy: localhost,127.0.0.1,::1,.svc,.cluster.local
+postgres:
+  enabled: false
+  reportingNamespace: ""
+  image: postgres:19-trixie
+  storage: 5Gi
+redis:
+  enabled: false
+  image: redis:8-alpine
