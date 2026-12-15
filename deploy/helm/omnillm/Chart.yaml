@@ -1,0 +1,6 @@
+apiVersion: v2
+name: omnillm
+description: OmniLLM gateway, PostgreSQL, Redis and authenticated HTTPS route
+type: application
+version: 0.1.0
+appVersion: bc21682
