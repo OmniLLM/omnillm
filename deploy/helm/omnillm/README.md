@@ -1,5 +1,7 @@
 # OmniLLM Helm deployment
 
+To use shared browser sign-in, first provision a Traefik authentication middleware in the release namespace. Set `gateway.uiAuthMiddleware` to its name. An empty value restores `ui-login` (Basic auth). This changes only the UI filter, never the API authentication rules.
+
 Use a dedicated namespace and one release. Build the repository image as `omnillm:local` or override `app.image`. By default the gateway uses its persistent home for SQLite, with no public route. Render with `helm template omnillm . -n omnillm`. Keep the home claim on upgrade.
 
 `postgres.enabled` requires a downstream image supporting `OMNILLM_DATABASE_URL` and existing `omnillm-postgres-{app,admin,tls}` Secrets. This chart does not migrate SQLite data. `redis.enabled` requires `omnillm-redis-auth`. See the corresponding templates for Secret keys. Leave `postgres.reportingNamespace` empty unless granting Grafana connectivity.
