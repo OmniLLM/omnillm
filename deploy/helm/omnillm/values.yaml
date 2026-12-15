@@ -3,6 +3,8 @@ manageNamespace: false
 node: ""
 storageClass: ""
 gateway:
+  portalNavigation: false
+  viewImage: public.ecr.aws/docker/library/python:3.13-slim-bookworm
   enabled: false
   uiAuthMiddleware: ""
   name: ""
