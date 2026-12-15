@@ -1,3 +1,5 @@
+import type { LoginResult } from "@/pages/providers/copilotRecovery"
+
 import { createLogger } from "@/lib/logger"
 import { getDesktopBackend, isDesktop } from "@/lib/runtime"
 
@@ -12,6 +14,7 @@ export interface Provider {
   alias?: string // Short provider reference used in alias/model names
   subtitle?: string // Deprecated compatibility spelling of alias
   isActive: boolean
+  reauth_required?: boolean
   authStatus: "authenticated" | "unauthenticated"
   enabledModelCount?: number
   totalModelCount?: number
@@ -361,6 +364,17 @@ async function apiFetch<T>(path: string, opts: RequestInit = {}): Promise<T> {
 
 export const listProviders = () =>
   apiFetch<Array<Provider>>("/api/admin/providers")
+
+export const startCopilotRecovery = (provider: string) =>
+  apiFetch<LoginResult>("/api/admin/providers/login", {
+    method: "POST",
+    body: JSON.stringify({ provider, method: "oauth" }),
+  })
+
+export const copilotRecoveryRequest = (
+  path: string,
+  method: "GET" | "POST" | "DELETE",
+) => apiFetch<LoginResult>(`/api/admin/providers/login/${path}`, { method })
 
 export const getProviderModels = (id: string) =>
   apiFetch<{ models: Array<Model> }>(`/api/admin/providers/${id}/models`)

@@ -2,7 +2,10 @@ package copilot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"omnillm/internal/lib/catalogstate"
+	"time"
 
 	"omnillm/internal/providers/types"
 	ghservice "omnillm/internal/services/github"
@@ -30,6 +33,7 @@ func (p *GitHubCopilotProvider) SetupAuth(options *types.AuthOptions) error {
 			name := ghservice.CopilotProviderName(user)
 			p.mu.Lock()
 			p.name = name
+			p.recordIdentity(user)
 			p.mu.Unlock()
 			log.Info().Str("provider", p.instanceID).Str("name", name).Msg("GitHub Copilot authenticated")
 		}
@@ -52,7 +56,6 @@ func (p *GitHubCopilotProvider) InitiateDeviceCodeFlow() (*ghservice.DeviceCodeR
 	}
 
 	log.Info().
-		Str("user_code", deviceCode.UserCode).
 		Str("verification_uri", deviceCode.VerificationURI).
 		Msg("GitHub OAuth device code generated")
 
@@ -92,6 +95,7 @@ func (p *GitHubCopilotProvider) PollAndCompleteDeviceCodeFlowContext(ctx context
 		name := ghservice.CopilotProviderName(user)
 		p.mu.Lock()
 		p.name = name
+		p.recordIdentity(user)
 		p.mu.Unlock()
 		log.Info().
 			Str("instance_id", p.instanceID).
@@ -108,5 +112,51 @@ func (p *GitHubCopilotProvider) PollAndCompleteDeviceCodeFlowContext(ctx context
 		return err
 	}
 
+	return nil
+}
+
+func (p *GitHubCopilotProvider) recordIdentity(user map[string]any) {
+	p.login, _ = user["login"].(string)
+	if id, ok := user["id"].(float64); ok && id > 0 {
+		p.accountID = fmt.Sprintf("%.0f", id)
+	}
+}
+
+func (p *GitHubCopilotProvider) CredentialGeneration() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.generation
+}
+
+// RecoveryIdentity checks an unpublished candidate without using editable names as identity.
+func (p *GitHubCopilotProvider) RecoveryIdentity(candidate *GitHubCopilotProvider) (string, bool, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if candidate.login == "" || candidate.accountID == "" || (p.accountID != "" && p.accountID != candidate.accountID) {
+		return "", false, errors.New("GitHub account could not be verified for this provider")
+	}
+	return candidate.login, p.accountID == "", nil
+}
+
+func (p *GitHubCopilotProvider) CommitRecovery(candidate *GitHubCopilotProvider, generation uint64) error {
+	return p.commitRecovery(candidate, generation, candidate.SaveToDB)
+}
+
+// The caller owns candidate exclusively. Publish only after the durable write succeeds.
+func (p *GitHubCopilotProvider) commitRecovery(candidate *GitHubCopilotProvider, generation uint64, save func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if generation != p.generation || candidate.instanceID != p.instanceID || candidate.token == "" || candidate.expiresAt <= time.Now().Unix() || (p.accountID != "" && candidate.accountID != p.accountID) {
+		return errors.New("Copilot account changed or expired; start again")
+	}
+	candidate.name = p.name
+	if err := save(); err != nil {
+		return errors.New("Failed to save Copilot credentials")
+	}
+	p.generation++
+	p.githubToken, p.token, p.expiresAt, p.baseURL = candidate.githubToken, candidate.token, candidate.expiresAt, candidate.baseURL
+	p.rejected, p.accountID, p.login = false, candidate.accountID, candidate.login
+	p.publishShapeCache(nil)
+	catalogstate.Refresh(p.instanceID)
 	return nil
 }

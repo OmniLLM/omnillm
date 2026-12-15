@@ -48,7 +48,11 @@ type GitHubCopilotProvider struct {
 	name         string
 	token        string // short-lived Copilot API token
 	githubToken  string // long-lived GitHub OAuth token
-	expiresAt    int64  // Copilot token expiry (unix timestamp)
+	generation   uint64
+	rejected     bool
+	accountID    string
+	login        string
+	expiresAt    int64 // Copilot token expiry (unix timestamp)
 	baseURL      string
 	tokenFetcher func(string) (*ghservice.CopilotTokenResponse, error)
 	// refreshGroup collapses concurrent token refreshes into a single upstream

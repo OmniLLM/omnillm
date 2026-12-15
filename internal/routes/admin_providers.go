@@ -79,7 +79,8 @@ func handleGetProviders(c *gin.Context) {
 				providerInfo["config"] = normalizedConfig
 			}
 
-			if authStatus == "authenticated" {
+			cop, isCopilot := provider.(*copilot.GitHubCopilotProvider)
+			if authStatus == "authenticated" || (isCopilot && cop.ReauthRequired()) {
 				models, err := loadProviderModels(provider, false)
 				if err != nil {
 					log.Warn().Err(err).Str("provider", provider.GetInstanceID()).Msg("Failed to load provider models")
@@ -94,6 +95,10 @@ func handleGetProviders(c *gin.Context) {
 				providerInfo["enabledModelCount"] = 0
 			}
 
+			if isCopilot && cop.ReauthRequired() {
+				providerInfo["reauth_required"] = true
+				providerInfo["authStatus"] = "unauthenticated"
+			}
 			providerList[i] = providerInfo
 		}(i, provider)
 	}
@@ -161,18 +166,6 @@ func handleAuthAndCreateProvider(c *gin.Context) {
 	if getSecurityOptions().AllowLocalEndpoints {
 		req.AllowLocalEndpoints = true
 	}
-
-	// Cancel any existing active auth flow before starting a new one to prevent
-	// concurrent goroutines from corrupting the singleton activeAuthFlow state.
-	activeAuthFlowMu.Lock()
-	if activeAuthFlow != nil {
-		if activeAuthFlow.cancelFn != nil {
-			activeAuthFlow.cancelFn()
-		}
-		log.Info().Str("provider", activeAuthFlow.ProviderID).Msg("Auth-and-create: cancelled previous auth flow")
-		activeAuthFlow = nil
-	}
-	activeAuthFlowMu.Unlock()
 
 	var reservation *providerInstanceReservation
 	switch providerType {
@@ -291,8 +284,11 @@ func handleAuthAndCreateProvider(c *gin.Context) {
 				cancelFn:       copilotCancel,
 			}
 			activeAuthFlowMu.Lock()
-			if activeAuthFlow != nil && activeAuthFlow.cancelFn != nil {
-				activeAuthFlow.cancelFn()
+			if deviceBusy() {
+				activeAuthFlowMu.Unlock()
+				copilotCancel()
+				c.JSON(409, gin.H{"error": "Another device login is in progress"})
+				return
 			}
 			activeAuthFlow = flow
 			activeAuthFlowMu.Unlock()
@@ -790,6 +786,10 @@ func handleRefreshProviderModels(c *gin.Context) {
 	// Force refresh: bypass cache and call external API
 	models, err := loadProviderModels(provider, true)
 	if err != nil {
+		if cop, ok := provider.(*copilot.GitHubCopilotProvider); ok && cop.ReauthRequired() {
+			c.JSON(500, gin.H{"error": ghservice.ErrCredentialsRejected.Error(), "reauth_required": true})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -989,16 +989,20 @@ func handleProviderAuth(c *gin.Context) {
 			cancelFn:       copilotCancel,
 		}
 		activeAuthFlowMu.Lock()
-		if activeAuthFlow != nil && activeAuthFlow.cancelFn != nil {
-			activeAuthFlow.cancelFn()
+		if deviceBusy() {
+			activeAuthFlowMu.Unlock()
+			copilotCancel()
+			releaseFlow()
+			c.JSON(409, gin.H{"error": "Another device login is in progress"})
+			return
 		}
 		activeAuthFlow = flow
 		activeAuthFlowMu.Unlock()
 
 		// Start polling for the access token in a goroutine
 		dc := deviceCode
-		prov := cop
-		reg := providerRegistry
+		prov := copilot.NewGitHubCopilotProvider(providerID, "")
+		generation := cop.CredentialGeneration()
 		go func() {
 			defer copilotCancel()
 			defer releaseFlow()
@@ -1010,7 +1014,7 @@ func handleProviderAuth(c *gin.Context) {
 				activeAuthFlowMu.Lock()
 				if activeAuthFlow == flow {
 					activeAuthFlow.Status = "error"
-					activeAuthFlow.Error = err.Error()
+					activeAuthFlow.Error = "GitHub device login failed"
 				}
 				activeAuthFlowMu.Unlock()
 				log.Error().Err(err).Str("provider", providerID).Msg("OAuth device code flow failed")
@@ -1022,17 +1026,12 @@ func handleProviderAuth(c *gin.Context) {
 				return
 			}
 			// Serialize final persistence with cancellation.
-			if err := prov.SaveToDB(); err != nil {
+			if err := cop.CommitRecovery(prov, generation); err != nil {
 				activeAuthFlow.Status = "error"
 				activeAuthFlow.Error = "Failed to save provider credentials"
 				activeAuthFlowMu.Unlock()
 				log.Error().Err(err).Str("provider", providerID).Msg("Failed to save token")
 				return
-			}
-
-			// Persist updated provider name to DB
-			if err := reg.TouchProvider(providerID); err != nil {
-				log.Warn().Err(err).Str("provider", providerID).Msg("Failed to update provider in registry")
 			}
 
 			activeAuthFlow.Status = "complete"
@@ -1058,6 +1057,18 @@ func handleProviderAuth(c *gin.Context) {
 			token = req.GithubToken
 		}
 		req.GithubToken = token
+		generation := cop.CredentialGeneration()
+		candidate := copilot.NewGitHubCopilotProvider(providerID, "")
+		if err := candidate.SetupAuth(&req); err != nil {
+			c.JSON(500, gin.H{"error": "Copilot authorization failed", "success": false, "message": "Copilot authorization failed"})
+			return
+		}
+		if err := cop.CommitRecovery(candidate, generation); err != nil {
+			c.JSON(409, gin.H{"error": err.Error(), "success": false, "message": err.Error()})
+			return
+		}
+		c.JSON(200, gin.H{"success": true, "message": "Provider authenticated successfully"})
+		return
 	}
 
 	if err := provider.SetupAuth(&req); err != nil {
@@ -1069,11 +1080,7 @@ func handleProviderAuth(c *gin.Context) {
 	}
 
 	// Save token to database if provider supports it
-	if isCopilot {
-		if err := cop.SaveToDB(); err != nil {
-			log.Error().Err(err).Str("provider", providerID).Msg("Failed to save token to database")
-		}
-	} else if codex, ok := provider.(*codexpkg.CodexProvider); ok {
+	if codex, ok := provider.(*codexpkg.CodexProvider); ok {
 		if err := codex.SaveToDB(); err != nil {
 			log.Error().Err(err).Str("provider", providerID).Msg("Failed to save token to database")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save provider credentials"})
@@ -1180,7 +1187,9 @@ func handleCompleteDeviceCode(c *gin.Context) {
 	}
 
 	// Poll for access token
-	if err := cop.PollAndCompleteDeviceCodeFlowContext(c.Request.Context(), deviceCodeResp); err != nil {
+	generation := cop.CredentialGeneration()
+	candidate := copilot.NewGitHubCopilotProvider(providerID, "")
+	if err := candidate.PollAndCompleteDeviceCodeFlowContext(c.Request.Context(), deviceCodeResp); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
 			"error":   fmt.Sprintf("Failed to complete OAuth: %v", err),
@@ -1189,8 +1198,9 @@ func handleCompleteDeviceCode(c *gin.Context) {
 	}
 
 	// Save tokens to database
-	if err := cop.SaveToDB(); err != nil {
-		log.Error().Err(err).Str("provider", providerID).Msg("Failed to save tokens to database")
+	if err := cop.CommitRecovery(candidate, generation); err != nil {
+		c.JSON(409, gin.H{"success": false, "error": err.Error()})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{

@@ -21,7 +21,10 @@ import (
 )
 
 func (p *GitHubCopilotProvider) GetHeaders(forVision bool) map[string]string {
-	token := p.GetToken()
+	return copilotHeaders(p.GetToken(), forVision)
+}
+
+func copilotHeaders(token string, forVision bool) map[string]string {
 	headers := map[string]string{
 		"Authorization":                       fmt.Sprintf("Bearer %s", token),
 		"Content-Type":                        "application/json",
@@ -57,14 +60,17 @@ func (p *GitHubCopilotProvider) GetModels() (*types.ModelsResponse, error) {
 	if debugEnabled() {
 		started = time.Now()
 	}
-	token := p.GetToken()
+	token, tokenErr := p.currentToken()
+	if tokenErr != nil {
+		return nil, tokenErr
+	}
 	if token == "" {
 		return nil, fmt.Errorf("provider not authenticated")
 	}
 
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/models", p.baseURL), nil)
+	req, err := http.NewRequest("GET", fmt.Sprintf("%s/models", p.GetBaseURL()), nil)
 	if err == nil {
-		for k, v := range p.GetHeaders(false) {
+		for k, v := range copilotHeaders(token, false) {
 			req.Header.Set(k, v)
 		}
 
@@ -150,11 +156,9 @@ func (p *GitHubCopilotProvider) GetModels() (*types.ModelsResponse, error) {
 
 				log.Warn().Err(decodeErr).Str("provider", p.instanceID).Msg("Failed to decode Copilot models response, falling back to built-in model list")
 			} else {
-				body, _ := io.ReadAll(resp.Body)
 				log.Warn().
 					Str("provider", p.instanceID).
 					Int("status", resp.StatusCode).
-					Str("body", string(body)).
 					Msg("Copilot models request failed, falling back to built-in model list")
 			}
 		} else {
@@ -247,7 +251,7 @@ func (p *GitHubCopilotProvider) CreateEmbeddings(payload map[string]interface{})
 		return nil, fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/embeddings", p.baseURL)
+	url := fmt.Sprintf("%s/embeddings", p.GetBaseURL())
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
