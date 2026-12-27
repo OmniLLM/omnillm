@@ -35,6 +35,7 @@ OmniLLM centralizes that into one gateway with:
 
 - OpenAI-compatible endpoints: `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`, `/v1/responses`
 - Anthropic-compatible endpoints: `/v1/messages`, `/v1/messages/count_tokens`
+- Gemini CLI: native `generateContent` and `streamGenerateContent` (SSE) under `/v1beta/models/`
 - provider priority and automatic fallback
 - virtual models with round-robin, random, priority, and weighted strategies
 - an admin UI for providers, logs, chat sessions, metering, access tokens, settings, and tool configs
@@ -303,6 +304,29 @@ See [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md) if you want to add an
 |---|---|
 | `POST` | `/v1/messages` |
 | `POST` | `/v1/messages/count_tokens` |
+
+### Gemini CLI
+
+Use **Gemini API key** mode (`security.auth.selectedType` set to `gemini-api-key`
+in `~/.gemini/settings.json`). Set `OMNILLM_API_KEY` to your gateway credential
+and `MODEL_ID` to an available ID from `GET /v1/models`. Use the gateway origin,
+not a URL ending in `/v1`. In a trusted workspace, run:
+
+```sh
+GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:5000 \
+GEMINI_API_KEY="$OMNILLM_API_KEY" \
+GEMINI_API_KEY_AUTH_MECHANISM=bearer \
+gemini --model "$MODEL_ID" -p "Read README.md and summarize it."
+```
+
+| Method | Route |
+|---|---|
+| `POST` | `/v1beta/models/{model}:generateContent` |
+| `POST` | `/v1beta/models/{model}:streamGenerateContent?alt=sse` |
+
+Both routes support a single candidate and client-executed functions. The
+model can use any compatible configured provider. These routes do not provide
+Google account sign-in, Vertex AI, or Google-hosted tools.
 
 ### Utility routes
 

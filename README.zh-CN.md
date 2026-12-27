@@ -31,6 +31,7 @@ OmniLLM 把这些能力集中到一个入口，提供：
 
 - OpenAI 兼容端点：`/v1/chat/completions`、`/v1/models`、`/v1/embeddings`、`/v1/responses`
 - Anthropic 兼容端点：`/v1/messages`、`/v1/messages/count_tokens`
+- Gemini CLI：`/v1beta/models/` 下的原生 `generateContent` 和 `streamGenerateContent`（SSE）
 - 提供商优先级和自动故障转移
 - 支持轮询、随机、优先级、加权策略的虚拟模型
 - 管理后台，用于提供商、日志、聊天会话、计量、访问令牌、设置和 ToolConfig
@@ -271,6 +272,28 @@ GitHub Copilot 根据登录账号 `/models` 目录中的 `supported_endpoints` �
 |---|---|
 | `POST` | `/v1/messages` |
 | `POST` | `/v1/messages/count_tokens` |
+
+### Gemini CLI
+
+选择 **Gemini API 密钥**模式（在 `~/.gemini/settings.json` 中将
+`security.auth.selectedType` 设为 `gemini-api-key`）。将 `OMNILLM_API_KEY`
+设为网关凭据，`MODEL_ID` 设为 `GET /v1/models` 返回的可用模型 ID。
+网关地址末尾不要加 `/v1`。在受信任的工作目录中运行：
+
+```sh
+GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:5000 \
+GEMINI_API_KEY="$OMNILLM_API_KEY" \
+GEMINI_API_KEY_AUTH_MECHANISM=bearer \
+gemini --model "$MODEL_ID" -p "读取 README.md 并总结内容。"
+```
+
+| 方法 | 路由 |
+|---|---|
+| `POST` | `/v1beta/models/{model}:generateContent` |
+| `POST` | `/v1beta/models/{model}:streamGenerateContent?alt=sse` |
+
+两个端点均支持单个候选回复和由客户端执行的函数调用，可使用任意已配置且兼容的提供商。
+这些端点不提供 Google 账号登录、Vertex AI 或 Google 托管工具。
 
 ### 工具路由
 
