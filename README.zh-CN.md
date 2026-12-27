@@ -38,13 +38,24 @@ OmniLLM 把这些能力集中到一个入口，提供：
 
 ## 界面截图
 
-![OmniLLM 管理控制台](docs/assets/admin-console.png)
+**提供者**页面展示了两个示例服务器 Local East 和 Local West，各启用了三个模型。
 
-其他页面：
+![OmniLLM 管理控制台中的两个提供商均已激活并通过认证](docs/assets/admin-console.zh-CN.png)
 
-- Chat: ![聊天界面](docs/assets/chat.png)
-- 虚拟模型: ![虚拟模型](docs/assets/virtual-models.png)
-- ToolConfig: ![ToolConfig](docs/assets/toolconfig.png)
+在命令行运行 `omnillm provider list` 和 `omnillm virtualmodel list`，可以查看这两个提供商以及虚拟模型的路由策略。
+
+![CLI 列出两个提供商，code-assist 使用优先级路由，quick-chat 使用轮询路由](docs/assets/cli.png)
+
+<details>
+<summary>虚拟模型、聊天和工具配置</summary>
+
+![虚拟模型页面展示 code-assist 和 quick-chat 的上游服务器](docs/assets/virtual-models.zh-CN.png)
+
+![在聊天页面与 Code Assistant 虚拟模型讨论如何设置备用服务器](docs/assets/chat.zh-CN.png)
+
+![在工具配置页面编辑 Claude Code 的默认模型和环境变量](docs/assets/toolconfig.zh-CN.png)
+
+</details>
 
 ## 快速开始
 

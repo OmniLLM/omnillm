@@ -2,6 +2,8 @@
 
 > Documentation in `docs/` is non-normative. The source of truth for current behavior is `openspec/specs/`.
 
+Admin UI and CLI screenshots: [English](../README.md#screenshots) · [简体中文](../README.zh-CN.md#界面截图)
+
 ## Current-state specifications
 
 | Capability | Normative specification | Supporting references |

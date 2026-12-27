@@ -42,13 +42,24 @@ OmniLLM centralizes that into one gateway with:
 
 ## Screenshots
 
-![OmniLLM Admin Console](docs/assets/admin-console.png)
+The **Providers** page shows two example servers, Local East and Local West, with three models enabled on each.
 
-Additional views:
+![OmniLLM admin console showing both providers active and authenticated](docs/assets/admin-console.png)
 
-- Chat: ![Chat Interface](docs/assets/chat.png)
-- Virtual Models: ![Virtual Models](docs/assets/virtual-models.png)
-- ToolConfig: ![ToolConfig](docs/assets/toolconfig.png)
+Run `omnillm provider list` and `omnillm virtualmodel list` to see the same providers and the routing strategy for each virtual model.
+
+![CLI output showing two providers, priority routing for code-assist, and round-robin routing for quick-chat](docs/assets/cli.png)
+
+<details>
+<summary>Virtual Models, Chat, and Tool Config</summary>
+
+![Virtual Models showing the upstream servers for code-assist and quick-chat](docs/assets/virtual-models.png)
+
+![Chat with the Code Assistant virtual model about setting up a backup server](docs/assets/chat.png)
+
+![Tool Config editing the default model and environment variables for Claude Code](docs/assets/toolconfig.png)
+
+</details>
 
 ## Quick Start
 
