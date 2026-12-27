@@ -12,6 +12,7 @@ import (
 	"omnillm/internal/lib/responsecache"
 	"omnillm/internal/providerdispatch"
 	"omnillm/internal/providers/types"
+	"omnillm/internal/registry"
 	"omnillm/internal/serialization"
 	"omnillm/internal/translation/toolarguments"
 	"strings"
@@ -82,15 +83,22 @@ func handleMessages(c *gin.Context) {
 	}
 	logLatencyProbe(requestIDStr, "anthropic_parse", startTime)
 
-	// Parse into map for tool loop logging (lazy: only if logger is active)
+	// Inspect native-only fields before looking up a canonical cache entry.
 	var payloadMap map[string]interface{}
-	_ = json.Unmarshal(body, &payloadMap)
+	if err := json.Unmarshal(body, &payloadMap); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": parseRequestMessage(err)}})
+		return
+	}
 	logRawAnthropicToolLoopPayload(requestIDStr, payloadMap)
 
 	originalModel := prepareCanonicalRequest(c, canonicalRequest, "anthropic")
 	logAnthropicToolLoopRequest(requestIDStr, canonicalRequest)
 
-	if hit := lookupResponseCache(c, canonicalRequest, requestIDStr); hit != nil {
+	var hit *cif.CanonicalResponse
+	if responsecache.LoadConfig().Enabled && (cacheableMessagesInput(c.Request.Header, payloadMap) || !hasActiveCopilot()) {
+		hit = lookupResponseCache(c, canonicalRequest, requestIDStr)
+	}
+	if hit != nil {
 		cachePolicy := claudeCodeToolArgumentPolicy(c.GetHeader("User-Agent"), requestIDStr, hit.Model, "response-cache", canonicalRequest.Stream, true)
 		hit = toolarguments.NormalizeResponseWithPolicy(hit, canonicalRequest.Tools, cachePolicy)
 		suppressThinking := !strings.Contains(c.GetHeader("anthropic-beta"), "interleaved-thinking")
@@ -164,6 +172,11 @@ func handleMessages(c *gin.Context) {
 				Str("upstream_model", candidate.UpstreamModel).
 				Msg("Converted CIF request to upstream model API")
 
+			if native, ok := candidate.Adapter.(interface {
+				SetMessagesInput([]byte, string, string, []string)
+			}); ok {
+				native.SetMessagesInput(body, originalModel, c.GetHeader("Anthropic-Version"), c.Request.Header.Values("Anthropic-Beta"))
+			}
 			var err error
 			if candidate.Request.Stream {
 				err = handleAnthropicStreamingResponse(c, candidate.Adapter, candidate.Request, requestIDStr, originalModel, providerID, startTime)
@@ -199,6 +212,89 @@ func handleMessages(c *gin.Context) {
 		return
 	}
 	writeProviderFailure(c, "api_error", lastErr)
+}
+
+func hasActiveCopilot() bool {
+	for _, provider := range registry.GetProviderRegistry().GetActiveProviders() {
+		if provider.GetID() == string(types.ProviderGitHubCopilot) {
+			return true
+		}
+	}
+	return false
+}
+
+// Native fields not represented in CIF must not collide with a canonical cache key.
+func cacheableMessagesInput(headers http.Header, payload map[string]any) bool {
+	if len(headers.Values("Anthropic-Beta")) != 0 {
+		return false
+	}
+	if version := headers.Get("Anthropic-Version"); version != "" && version != "2023-06-01" {
+		return false
+	}
+	for key, value := range payload {
+		switch key {
+		case "model", "max_tokens", "temperature", "top_p", "stop_sequences", "stream", "cache_control":
+		case "system":
+			if _, ok := value.(string); !ok {
+				return false
+			}
+		case "messages", "tools":
+			items, _ := value.([]any)
+			for _, item := range items {
+				obj, _ := item.(map[string]any)
+				if key == "messages" {
+					if len(obj) != 2 || !cacheableMessagesContent(obj["content"]) {
+						return false
+					}
+					continue
+				}
+				for field := range obj {
+					switch field {
+					case "name", "description", "input_schema", "cache_control":
+					default:
+						return false
+					}
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func cacheableMessagesContent(content any) bool {
+	if _, ok := content.(string); ok {
+		return true
+	}
+	blocks, ok := content.([]any)
+	if !ok {
+		return false
+	}
+	for _, raw := range blocks {
+		block, _ := raw.(map[string]any)
+		switch block["type"] {
+		case "text":
+			if len(block) != 2 || block["text"] == nil {
+				return false
+			}
+		case "tool_use":
+			if len(block) != 4 || block["id"] == nil || block["name"] == nil || block["input"] == nil {
+				return false
+			}
+		case "tool_result":
+			_, hasError := block["is_error"]
+			if block["tool_use_id"] == nil || (!hasError && len(block) != 3) || (hasError && len(block) != 4) {
+				return false
+			}
+			if _, ok := block["content"].(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func handleAnthropicNonStreamingResponse(c *gin.Context, adapter types.ProviderAdapter, canonicalRequest *cif.CanonicalRequest, requestID, originalModel, providerID string, startTime time.Time) error {

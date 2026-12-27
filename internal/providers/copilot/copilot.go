@@ -3,7 +3,6 @@ package copilot
 
 import (
 	"maps"
-	"strings"
 
 	ghservice "omnillm/internal/services/github"
 )
@@ -54,10 +53,8 @@ func (p *GitHubCopilotProvider) CloneForIdentity(instanceID string) *GitHubCopil
 		baseURL:      p.baseURL,
 		tokenFetcher: p.tokenFetcher,
 	}
-	p.mu.RUnlock()
-	p.shapeMu.RLock()
 	clone.shapeCache = maps.Clone(p.shapeCache)
-	p.shapeMu.RUnlock()
+	p.mu.RUnlock()
 	return clone
 }
 
@@ -68,40 +65,12 @@ func (p *GitHubCopilotProvider) GetBaseURL() string {
 	return p.baseURL
 }
 
-// IsResponsesOnlyModel reports whether the given Copilot model is known to
-// require the /responses endpoint and cannot be served via /chat/completions.
-//
-// Returns true only when the shape cache (populated by GetModels) explicitly
-// marks the model as responses-only. Returns false on cache miss, nil cache,
-// or empty model name — callers should fall back to their existing heuristics
-// (e.g. shared.IsGPT5Family) in that case.
-//
-// Provider-dispatch code uses this via an interface assertion to avoid the
-// import cycle that would arise from depending on the copilot package directly.
-func (p *GitHubCopilotProvider) publishShapeCache(cache modelShapeCache) {
-	p.shapeMu.Lock()
-	p.shapeCache = cache
-	p.shapeMu.Unlock()
-}
-
-func (p *GitHubCopilotProvider) lookupShape(model string) (copilotAPIShape, bool) {
-	if p == nil {
-		return "", false
-	}
-	p.shapeMu.RLock()
-	shape, ok := p.shapeCache[model]
-	p.shapeMu.RUnlock()
-	return shape, ok
-}
-
-func (p *GitHubCopilotProvider) IsResponsesOnlyModel(model string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(model))
-	if normalized == "" {
+func (p *GitHubCopilotProvider) publishShapeCache(generation uint64, cache modelShapeCache) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if generation != p.generation || p.rejected {
 		return false
 	}
-	if isKnownResponsesOnlyModelKey(normalized) {
-		return true
-	}
-	shape, ok := p.lookupShape(normalized)
-	return ok && shape == shapeResponses
+	p.shapeCache = cache
+	return true
 }

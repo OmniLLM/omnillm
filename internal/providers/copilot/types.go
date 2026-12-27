@@ -15,8 +15,8 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// Shared HTTP clients. Ordinary calls keep a short total budget. Claude chat
-// completions and /responses get reasoning-sized response-header budgets, and
+// Shared HTTP clients. Ordinary calls keep a short total budget. Messages
+// and /responses get reasoning-sized response-header budgets, and
 // streaming bodies remain unbounded after headers arrive.
 var (
 	copilotHTTPClient = shared.DefaultHTTPClient(
@@ -59,12 +59,16 @@ type GitHubCopilotProvider struct {
 	// call (thundering-herd protection): when many requests find the token
 	// expired at once, only one performs the exchange and the rest wait for it.
 	refreshGroup singleflight.Group
-	shapeMu      sync.RWMutex
-	shapeCache   modelShapeCache // immutable snapshot replaced after successful model discovery
+	shapeCache   modelShapeCache // guarded by mu along with the credential generation
 }
 
 type CopilotAdapter struct {
-	provider *GitHubCopilotProvider
+	provider   *GitHubCopilotProvider
+	profile    modelProfile
+	shape      copilotAPIShape
+	generation uint64
+	bound      bool
+	native     *nativeMessages
 }
 
 const (
@@ -78,11 +82,17 @@ type copilotAPIShape string
 const (
 	shapeChat      copilotAPIShape = "chat_completions" // POST /chat/completions
 	shapeResponses copilotAPIShape = "responses"        // POST /responses
+	shapeMessages  copilotAPIShape = "messages"         // POST /v1/messages
 )
 
-// modelShapeCache maps a Copilot model ID to its preferred API shape.
-// Built from the supported_endpoints field returned by GET /models.
-type modelShapeCache map[string]copilotAPIShape
+type modelProfile struct {
+	id                        string
+	chat, responses, messages bool
+	outputLimit               int
+	parallelTools             bool
+}
+
+type modelShapeCache map[string]modelProfile
 
 var copilotToolNamePattern = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
@@ -112,14 +122,6 @@ func (e *copilotAPIError) IsAuthenticationError() bool {
 
 	body := strings.ToLower(string(e.body))
 	return strings.Contains(body, "token expired") || strings.Contains(body, "unauthorized")
-}
-
-type copilotErrorEnvelope struct {
-	Error struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    string `json:"code"`
-	} `json:"error"`
 }
 
 type copilotToolNameMapper struct {

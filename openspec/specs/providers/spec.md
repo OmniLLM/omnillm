@@ -139,8 +139,12 @@ Provider adapters SHALL preserve gateway contracts while applying verified provi
 - **THEN** OpenAI-compatible serialization emits empty-string content with the tool calls
 
 #### Scenario: Copilot GPT-5 family
-- **WHEN** Copilot receives `gpt-5-mini`
-- **THEN** it uses chat completions, while other GPT-5-family models may use Responses unless chat shape is forced
+- **WHEN** a model name matches a former family-based routing exception
+- **THEN** the same advertised endpoint and request compatibility rules apply as for any other model, without forcing Chat
+
+#### Scenario: Copilot protocol-specific fields
+- **WHEN** Copilot receives a request with a maximum output length
+- **THEN** the adapter selects the limit field by protocol and verified capabilities, never by model name, and uses `max_output_tokens` for Responses
 
 #### Scenario: Copilot tool-call stream
 - **WHEN** Copilot interleaves indexed tool-call arguments or supplies first-chunk arguments
@@ -149,21 +153,6 @@ Provider adapters SHALL preserve gateway contracts while applying verified provi
 #### Scenario: User identifier cap
 - **WHEN** an OpenAI-compatible user identifier is oversized, including after extras merge
 - **THEN** it is trimmed and capped before the upstream request
-
-### Requirement: Copilot Claude response-header budget
-GitHub Copilot Claude chat-completions requests SHALL use a dedicated configurable response-header timeout budget that is longer than the ordinary Copilot request budget, while model listing, embeddings, and non-Claude chat-completions SHALL retain the ordinary budget. Streaming response bodies SHALL remain unbounded after response headers arrive.
-
-#### Scenario: Slow Claude response headers
-- **WHEN** a Copilot Claude chat-completions request takes longer than the ordinary request budget but returns headers within the Claude budget
-- **THEN** the request continues rather than failing at the ordinary timeout boundary
-
-#### Scenario: Ordinary Copilot request
-- **WHEN** a non-Claude chat-completions, model-list, or embeddings request is made
-- **THEN** it uses the ordinary Copilot request timeout
-
-#### Scenario: Claude budget exhausted
-- **WHEN** a Copilot Claude request does not return headers within its configured budget
-- **THEN** the attempt fails once and provider dispatch may proceed to its next candidate without an automatic duplicate request
 
 ### Requirement: Copilot timeout diagnostics
 A Copilot upstream timeout SHALL emit one structured warning containing the provider instance, request identifier when available, canonical model, upstream endpoint, configured timeout budget, and elapsed duration, without including credentials or request content.
@@ -245,15 +234,19 @@ OpenAI and Antigravity OAuth authorization-code flows SHALL preserve their provi
 - **THEN** each provider preserves its existing request parameters, response handling, and refresh-token retention behavior
 
 ### Requirement: Concurrent Copilot shape metadata
-GitHub Copilot model-shape metadata SHALL support concurrent model-list refresh and request-shape lookup without data races, map mutation hazards, or partially published metadata.
+GitHub Copilot SHALL publish complete, account-local snapshots of advertised endpoints and capabilities atomically. It MUST NOT use model names, families, or built-in model lists to replace missing discovery data.
 
 #### Scenario: Model discovery overlaps request routing
 - **WHEN** a successful Copilot model-list refresh publishes shape metadata while requests concurrently select an upstream API shape
 - **THEN** each request observes either the previous complete snapshot or the new complete snapshot and shape selection remains valid
 
 #### Scenario: Shape metadata is unavailable
-- **WHEN** no complete shape snapshot has been published for a model
-- **THEN** the existing model-family fallback determines the request shape
+- **WHEN** the existing bounded discovery process cannot establish usable endpoints for the requested model
+- **THEN** the candidate returns a capability error without a generation request or a fabricated model
+
+#### Scenario: Discovery fails after success
+- **WHEN** a temporary refresh fails
+- **THEN** only a still-eligible last-good snapshot for the same account may be reused under existing freshness and authentication rules
 
 ### Requirement: Copilot Responses custom-tool fidelity
 The Copilot Responses adapter SHALL preserve native custom tool definitions, call history, results, provider output, raw input streaming, names, ordering, and call identifiers without coercing custom tools to function calls.
@@ -633,3 +626,41 @@ Copilot SHALL distinguish rejection of the current GitHub credential from ordina
 #### Scenario: Recovery supersedes an old failure
 - **WHEN** new credentials are validated and committed and a previous renewal later fails
 - **THEN** the old result cannot restore the rejection state or replace the new credentials
+
+### Requirement: Copilot capability-based response-header budget
+Copilot Messages calls and Chat Completions calls for Messages-capable models SHALL use the existing extended configurable header budget. Streaming bodies SHALL have no total timeout after headers. Other Chat calls, discovery, embeddings and Responses SHALL retain their respective budgets.
+
+#### Scenario: Slow response headers
+- **WHEN** a Messages-capable model responds after the ordinary timeout but within the extended budget
+- **THEN** the request continues even if its identifier is unfamiliar
+
+#### Scenario: Extended budget exhausted
+- **WHEN** the extended header timeout expires
+- **THEN** the attempt fails once and dispatch may proceed to the next eligible candidate without duplicating the request
+
+#### Scenario: Ordinary Chat endpoint
+- **WHEN** a model only advertises Chat Completions
+- **THEN** it uses the ordinary Chat budget regardless of its name
+
+### Requirement: Copilot HTTP protocol negotiation
+For streaming and non-streaming generation Copilot SHALL select the first compatible HTTP endpoint in the order `/v1/messages`, `/responses`, `/chat/completions` from the resolved model's `supported_endpoints`. Copilot MUST NOT use name-based exceptions for payloads, buffering or endpoint choice, or treat WebSocket or arbitrary URLs as supported HTTP paths.
+
+#### Scenario: Native and compatibility formats coexist
+- **WHEN** an unfamiliar model advertises Messages and Chat, or Responses and Chat, in either order
+- **THEN** an ordinary generation request uses Messages or Responses respectively, not Chat
+
+#### Scenario: Native tool semantics
+- **WHEN** a request needs native Responses custom tools and Responses is advertised alongside Messages
+- **THEN** the adapter chooses Responses and preserves native calls and results
+
+#### Scenario: Only Chat is supported
+- **WHEN** a catalog entry declares only `/chat/completions`
+- **THEN** all supported gateway inputs use Chat with `messages`, never a vendor endpoint inferred from the identifier
+
+#### Scenario: No executable HTTP protocol
+- **WHEN** the advertised list is absent, empty, WebSocket-only, unknown, or incompatible with required request semantics
+- **THEN** the candidate fails explicitly without sending generation traffic
+
+#### Scenario: Messages tool continuation
+- **WHEN** any gateway dialect uses a Messages-only upstream for a tool conversation
+- **THEN** the adapter preserves system instructions, ordered `tool_use` and `tool_result` blocks, identifiers, usage and stop reasons and returns the requested dialect with one terminal result

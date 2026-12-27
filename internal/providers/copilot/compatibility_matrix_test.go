@@ -56,9 +56,9 @@ func TestCopilotResponsesPayloadPreservesStructuredFunctionOutput(t *testing.T) 
 
 func TestCompatibilityManifestCopilotShapeRows(t *testing.T) {
 	provider := NewGitHubCopilotProvider("compat-shapes", "")
-	provider.shapeCache = map[string]copilotAPIShape{
-		"claude-opus-4.7": shapeChat,
-		"gpt-5.5":         shapeResponses,
+	provider.shapeCache = modelShapeCache{
+		"claude-opus-4.7": {chat: true},
+		"gpt-5.5":         {responses: true},
 	}
 	adapter := &CopilotAdapter{provider: provider}
 
@@ -66,7 +66,7 @@ func TestCompatibilityManifestCopilotShapeRows(t *testing.T) {
 		if row.Provider != "github-copilot" || row.UpstreamShape == testcompat.ShapeClaude {
 			continue
 		}
-		got := adapter.selectShape(row.Model, &cif.CanonicalRequest{Model: row.Model})
+		got := adapter.forRequest(&cif.CanonicalRequest{Model: row.Model}).shape
 		if string(got) != string(row.UpstreamShape) {
 			t.Errorf("%s selected %q, want %q", row.Name, got, row.UpstreamShape)
 		}

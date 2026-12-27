@@ -51,6 +51,7 @@ func TestAnthropicLegacyTupleCopilotContinuation(t *testing.T) {
 	}))
 	defer upstream.Close()
 	adapter := newTestAdapter(t, upstream.URL)
+	adapter.provider.shapeCache = modelShapeCache{"claude-sonnet-5.5": {chat: true}}
 	tool := `{"name":"color_harmony","input_schema":{"type":"object","properties":{"baseColor":{"type":"array","items":[{"type":"integer","minimum":0,"maximum":255},{"type":"integer","minimum":0,"maximum":255},{"type":"integer","minimum":0,"maximum":255}],"additionalItems":false}},"required":["baseColor"]}}`
 	history := `[{"role":"user","content":"Use RGB"}]`
 	for turn := range 2 {

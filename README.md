@@ -273,6 +273,14 @@ The current codebase supports these provider families in user-facing flows:
 | OpenAI (ChatGPT) | ChatGPT OAuth (PKCE) | Browser sign-in; uses a ChatGPT subscription instead of an API key |
 | Antigravity | Google OAuth | Onboarded through the admin OAuth flow |
 
+For GitHub Copilot, OmniLLM reads `supported_endpoints` from the signed-in
+account's `/models` catalog. Among compatible HTTP endpoints it prefers
+`/v1/messages`, then `/responses`, then `/chat/completions`. Native custom tools
+and `previous_response_id` require Responses. Missing, unknown or WebSocket-only
+endpoints make that candidate unavailable; OmniLLM does not guess from the model
+name. Native Messages requests retain compatible fields, `anthropic-version`
+and `anthropic-beta`, but use Copilot authentication.
+
 The admin UI and CLI add providers through auth-first onboarding: credentials or OAuth are validated before the provider instance is registered, so failed setup attempts do not leave unauthenticated placeholder providers behind. The same login flow can re-authenticate an existing provider without replacing its instance.
 
 See [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md) if you want to add another provider.

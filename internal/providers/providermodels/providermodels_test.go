@@ -11,14 +11,7 @@ func TestUpstreamAPI(t *testing.T) {
 		model    string
 		want     providermodels.APIShape
 	}{
-		// GitHub Copilot — always chat completions
-		{"github-copilot", "gpt-4o", providermodels.ChatCompletions},
-		{"github-copilot", "claude-3.5-sonnet", providermodels.ChatCompletions},
-		{"github-copilot", "claude-haiku-4.5", providermodels.ChatCompletions},
-		{"github-copilot", "claude-sonnet-4.6", providermodels.ChatCompletions},
-		{"github-copilot", "gpt-5-mini", providermodels.ChatCompletions},
-		{"github-copilot", "gpt-5.4", providermodels.ChatCompletions},
-		{"github-copilot", "gpt-5-codex", providermodels.ChatCompletions},
+		{"github-copilot", "opaque", providermodels.Dynamic},
 
 		// Azure OpenAI — always responses
 		{"azure-openai", "gpt-4o", providermodels.Responses},
@@ -57,13 +50,10 @@ func TestPredicates(t *testing.T) {
 	if !providermodels.IsChatCompletions("alibaba", "qwen3.6-plus") {
 		t.Error("IsChatCompletions(alibaba, qwen3.6-plus) should be true")
 	}
-	if !providermodels.IsChatCompletions("github-copilot", "gpt-4o") {
-		t.Error("IsChatCompletions(github-copilot, gpt-4o) should be true")
+	if providermodels.IsChatCompletions("github-copilot", "opaque") || providermodels.IsResponses("github-copilot", "opaque") {
+		t.Error("Copilot protocol requires the account catalog")
 	}
 	if !providermodels.IsResponses("azure-openai", "gpt-4o") {
 		t.Error("IsResponses(azure-openai, gpt-4o) should be true")
-	}
-	if providermodels.IsResponses("github-copilot", "gpt-5.4") {
-		t.Error("IsResponses(github-copilot, gpt-5.4) should be false — copilot is chat completions")
 	}
 }

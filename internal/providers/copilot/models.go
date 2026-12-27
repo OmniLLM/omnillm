@@ -60,6 +60,7 @@ func (p *GitHubCopilotProvider) GetModels() (*types.ModelsResponse, error) {
 	if debugEnabled() {
 		started = time.Now()
 	}
+	generation := p.CredentialGeneration()
 	token, tokenErr := p.currentToken()
 	if tokenErr != nil {
 		return nil, tokenErr
@@ -68,133 +69,114 @@ func (p *GitHubCopilotProvider) GetModels() (*types.ModelsResponse, error) {
 		return nil, fmt.Errorf("provider not authenticated")
 	}
 
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/models", p.GetBaseURL()), nil)
-	if err == nil {
-		for k, v := range copilotHeaders(token, false) {
-			req.Header.Set(k, v)
-		}
-
-		client := copilotHTTPClient
-		resp, err := client.Do(req)
-		if err == nil {
-			defer resp.Body.Close()
-
-			if resp.StatusCode == http.StatusOK {
-				var payload struct {
-					Data []struct {
-						ID           string `json:"id"`
-						Name         string `json:"name"`
-						Capabilities struct {
-							Tokenizer string `json:"tokenizer"`
-							Limits    struct {
-								MaxContextWindowTokens int `json:"max_context_window_tokens"`
-								MaxOutputTokens        int `json:"max_output_tokens"`
-							} `json:"limits"`
-							Supports struct {
-								ToolCalls         bool `json:"tool_calls"`
-								ParallelToolCalls bool `json:"parallel_tool_calls"`
-								Dimensions        bool `json:"dimensions"`
-							} `json:"supports"`
-						} `json:"capabilities"`
-						SupportedEndpoints []string `json:"supported_endpoints"`
-					} `json:"data"`
-					Object string `json:"object"`
-				}
-
-				decodeErr := json.NewDecoder(resp.Body).Decode(&payload)
-				if decodeErr == nil && len(payload.Data) > 0 {
-					// Build shape cache from supported_endpoints in the Copilot /models response
-					cache := make(modelShapeCache, len(payload.Data))
-					for _, m := range payload.Data {
-						key := strings.ToLower(strings.TrimSpace(m.ID))
-						cache[key] = shapeFromEndpoints(m.SupportedEndpoints)
-					}
-					p.publishShapeCache(cache)
-					models := make([]types.Model, 0, len(payload.Data))
-					for _, model := range payload.Data {
-						capabilities := map[string]interface{}{}
-						if model.Capabilities.Tokenizer != "" {
-							capabilities["tokenizer"] = model.Capabilities.Tokenizer
-						}
-						if model.Capabilities.Supports.ToolCalls {
-							capabilities["function_calling"] = true
-						}
-						if model.Capabilities.Supports.ParallelToolCalls {
-							capabilities["parallel_tool_calls"] = true
-						}
-						if model.Capabilities.Supports.Dimensions {
-							capabilities["embeddings"] = true
-						}
-
-						maxTokens := model.Capabilities.Limits.MaxContextWindowTokens
-						outputTokens := model.Capabilities.Limits.MaxOutputTokens
-						if maxTokens == 0 {
-							maxTokens = outputTokens
-						}
-
-						models = append(models, types.Model{
-							ID:           model.ID,
-							Name:         firstNonEmpty(model.Name, model.ID),
-							MaxTokens:    maxTokens,
-							OutputTokens: outputTokens,
-							Provider:     p.instanceID,
-							Capabilities: capabilities,
-						})
-					}
-					if debugEnabled() {
-						log.Debug().
-							Str("provider", p.instanceID).
-							Int("model_count", len(payload.Data)).
-							Int64("elapsed_ms", time.Since(started).Milliseconds()).
-							Msg("Copilot GetModels live fetch")
-					}
-					return &types.ModelsResponse{
-						Data:   models,
-						Object: firstNonEmpty(payload.Object, "list"),
-					}, nil
-				}
-
-				log.Warn().Err(decodeErr).Str("provider", p.instanceID).Msg("Failed to decode Copilot models response, falling back to built-in model list")
-			} else {
-				log.Warn().
-					Str("provider", p.instanceID).
-					Int("status", resp.StatusCode).
-					Msg("Copilot models request failed, falling back to built-in model list")
-			}
-		} else {
-			log.Warn().Err(err).Str("provider", p.instanceID).Msg("Failed to fetch Copilot models, falling back to built-in model list")
-		}
+	baseURL := p.GetBaseURL()
+	if generation != p.CredentialGeneration() {
+		return nil, fmt.Errorf("Copilot credentials changed before discovery")
+	}
+	req, err := http.NewRequest("GET", fmt.Sprintf("%s/models", baseURL), nil)
+	if err != nil {
+		return nil, fmt.Errorf("create Copilot catalog request: %w", err)
+	}
+	for k, v := range copilotHeaders(token, false) {
+		req.Header.Set(k, v)
 	}
 
+	resp, err := copilotHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch Copilot catalog: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Copilot catalog returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data []struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Capabilities struct {
+				Tokenizer string `json:"tokenizer"`
+				Limits    struct {
+					MaxContextWindowTokens int `json:"max_context_window_tokens"`
+					MaxOutputTokens        int `json:"max_output_tokens"`
+				} `json:"limits"`
+				Supports struct {
+					ToolCalls         bool `json:"tool_calls"`
+					ParallelToolCalls bool `json:"parallel_tool_calls"`
+					Dimensions        bool `json:"dimensions"`
+				} `json:"supports"`
+			} `json:"capabilities"`
+			SupportedEndpoints []string `json:"supported_endpoints"`
+		} `json:"data"`
+		Object string `json:"object"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode Copilot catalog: %w", err)
+	}
+	cache := make(modelShapeCache, len(payload.Data))
+	models := make([]types.Model, 0, len(payload.Data))
+	for _, model := range payload.Data {
+		model.ID = strings.TrimSpace(model.ID)
+		if model.ID == "" {
+			continue
+		}
+		profile := modelProfile{id: model.ID, outputLimit: model.Capabilities.Limits.MaxOutputTokens, parallelTools: model.Capabilities.Supports.ParallelToolCalls}
+		for _, path := range model.SupportedEndpoints {
+			switch path {
+			case "/v1/messages":
+				profile.messages = true
+			case "/responses":
+				profile.responses = true
+			case "/chat/completions":
+				profile.chat = true
+			}
+		}
+		cache[model.ID] = profile
+		capabilities := map[string]interface{}{}
+		if model.Capabilities.Tokenizer != "" {
+			capabilities["tokenizer"] = model.Capabilities.Tokenizer
+		}
+		if model.Capabilities.Supports.ToolCalls {
+			capabilities["function_calling"] = true
+		}
+		if model.Capabilities.Supports.ParallelToolCalls {
+			capabilities["parallel_tool_calls"] = true
+		}
+		if model.Capabilities.Supports.Dimensions {
+			capabilities["embeddings"] = true
+		}
+
+		maxTokens := model.Capabilities.Limits.MaxContextWindowTokens
+		outputTokens := model.Capabilities.Limits.MaxOutputTokens
+		if maxTokens == 0 {
+			maxTokens = outputTokens
+		}
+
+		models = append(models, types.Model{
+			ID:           model.ID,
+			Name:         firstNonEmpty(model.Name, model.ID),
+			MaxTokens:    maxTokens,
+			OutputTokens: outputTokens,
+			Provider:     p.instanceID,
+			Capabilities: capabilities,
+		})
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("Copilot catalog contains no models")
+	}
+	if !p.publishShapeCache(generation, cache) {
+		return nil, fmt.Errorf("Copilot credentials changed during discovery")
+	}
 	if debugEnabled() {
 		log.Debug().
 			Str("provider", p.instanceID).
+			Int("model_count", len(payload.Data)).
 			Int64("elapsed_ms", time.Since(started).Milliseconds()).
-			Msg("Copilot GetModels fallback list")
+			Msg("Copilot GetModels live fetch")
 	}
-
-	models := []types.Model{
-		{
-			ID:          "gpt-4o",
-			Name:        "GPT-4o",
-			Description: "Most capable GPT-4o model with vision",
-			MaxTokens:   128000,
-			Provider:    p.instanceID,
-			Capabilities: map[string]interface{}{
-				"tokenizer":        "o200k_base",
-				"vision":           true,
-				"function_calling": true,
-				"streaming":        true,
-			},
-		},
-		// (other built-in models omitted for brevity in this file)
-	}
-
 	return &types.ModelsResponse{
-		Data:     models,
-		Object:   "list",
-		Degraded: true,
-		Source:   "built-in",
+		Data:   models,
+		Object: firstNonEmpty(payload.Object, "list"),
 	}, nil
 }
 
@@ -219,6 +201,10 @@ func (p *GitHubCopilotProvider) CreateChatCompletions(payload map[string]interfa
 		return nil, fmt.Errorf("failed to parse request: %w", err)
 	}
 
+	// The legacy entry point does not go through the gateway's catalog resolver.
+	if _, err := p.GetModels(); err != nil {
+		return nil, err
+	}
 	adapter := p.GetAdapter().(*CopilotAdapter)
 	response, err := adapter.Execute(context.Background(), canonicalReq)
 	if err != nil {
@@ -288,25 +274,4 @@ func (p *GitHubCopilotProvider) GetUsage() (map[string]interface{}, error) {
 		return nil, fmt.Errorf("GitHub token not available")
 	}
 	return ghservice.GetCopilotUsage(githubToken)
-}
-
-// shapeFromEndpoints returns the preferred copilotAPIShape for a model given
-// its supported_endpoints list from the Copilot /models response.
-// A model that lists /responses but NOT /chat/completions is responses-only.
-// All other models default to chat/completions.
-func shapeFromEndpoints(endpoints []string) copilotAPIShape {
-	hasResponses := false
-	hasChat := false
-	for _, ep := range endpoints {
-		if strings.HasSuffix(ep, "/responses") {
-			hasResponses = true
-		}
-		if strings.HasSuffix(ep, "/chat/completions") {
-			hasChat = true
-		}
-	}
-	if hasResponses && !hasChat {
-		return shapeResponses
-	}
-	return shapeChat
 }

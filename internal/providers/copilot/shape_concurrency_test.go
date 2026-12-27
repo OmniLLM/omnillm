@@ -1,47 +1,45 @@
 package copilot
 
 import (
-	"strings"
 	"sync"
 	"testing"
 
 	"omnillm/internal/cif"
 )
 
-func TestShapeCacheNormalizesPublishedModelIDs(t *testing.T) {
+func TestShapeCachePreservesDistinctModelIDs(t *testing.T) {
 	provider := &GitHubCopilotProvider{}
-	cache := modelShapeCache{}
-	modelID := "  GPT-5-CUSTOM  "
-	cache[strings.ToLower(strings.TrimSpace(modelID))] = shapeResponses
-	provider.publishShapeCache(cache)
-	if !provider.IsResponsesOnlyModel("gpt-5-custom") {
-		t.Fatal("normalized model ID did not resolve from shape cache")
+	provider.publishShapeCache(0, modelShapeCache{
+		"Opaque": {responses: true},
+		"opaque": {chat: true},
+	})
+	adapter := &CopilotAdapter{provider: provider}
+	for id, want := range map[string]copilotAPIShape{"  Opaque  ": shapeResponses, "opaque": shapeChat, "OPAQUE": ""} {
+		if got := adapter.forRequest(&cif.CanonicalRequest{Model: id}).shape; got != want {
+			t.Errorf("model %q resolved to %q, want %q", id, got, want)
+		}
 	}
 }
 
 func TestShapeCacheConcurrentPublishAndLookup(t *testing.T) {
 	provider := &GitHubCopilotProvider{}
 	adapter := &CopilotAdapter{provider: provider}
-	request := &cif.CanonicalRequest{}
+	request := &cif.CanonicalRequest{Model: "model"}
+	provider.publishShapeCache(0, modelShapeCache{"model": {chat: true}})
 
 	var wg sync.WaitGroup
 	for i := range 1000 {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			shape := shapeChat
-			if i%2 == 0 {
-				shape = shapeResponses
-			}
-			provider.publishShapeCache(modelShapeCache{"model": shape})
+			provider.publishShapeCache(0, modelShapeCache{"model": {chat: i%2 != 0, responses: i%2 == 0}})
 		}()
 		go func() {
 			defer wg.Done()
-			shape := adapter.selectShape("model", request)
+			shape := adapter.forRequest(request).shape
 			if shape != shapeChat && shape != shapeResponses {
 				t.Errorf("unexpected shape %q", shape)
 			}
-			_ = provider.IsResponsesOnlyModel("model")
 		}()
 	}
 	wg.Wait()

@@ -8,7 +8,7 @@ func TestCloneForIdentityPreservesInMemoryCredentials(t *testing.T) {
 	p.githubToken = "github-token"
 	p.expiresAt = 123
 	p.baseURL = "https://example.test"
-	p.shapeCache = modelShapeCache{"model": shapeResponses}
+	p.shapeCache = modelShapeCache{"model": {responses: true}}
 	clone := p.CloneForIdentity("new-id")
 	if clone == p || clone.GetInstanceID() != "new-id" || clone.GetName() != "Custom name" {
 		t.Fatalf("clone identity = %#v", clone)
@@ -16,8 +16,8 @@ func TestCloneForIdentityPreservesInMemoryCredentials(t *testing.T) {
 	if clone.token != p.token || clone.githubToken != p.githubToken || clone.expiresAt != p.expiresAt || clone.baseURL != p.baseURL {
 		t.Fatal("clone did not preserve Copilot credentials and endpoint")
 	}
-	clone.shapeCache["model"] = shapeChat
-	if p.shapeCache["model"] != shapeResponses {
+	clone.shapeCache["model"] = modelProfile{chat: true}
+	if !p.shapeCache["model"].responses {
 		t.Fatal("clone shared mutable shape metadata")
 	}
 }

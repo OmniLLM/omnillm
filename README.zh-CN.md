@@ -245,6 +245,12 @@ OmniLLM 可以统一管理 Claude Code、Codex、Droid、OpenCode、AMP 等工�
 | Codex | API key | OpenAI Codex 集成 |
 | Antigravity | Google OAuth | 通过管理后台 OAuth 流程接入 |
 
+GitHub Copilot 根据登录账号 `/models` 目录中的 `supported_endpoints` 选择协议。
+在能满足请求的 HTTP 端点中，依次优先使用 `/v1/messages`、`/responses`、
+`/chat/completions`。原生自定义工具和 `previous_response_id` 需要 Responses。
+端点缺失、无法识别或仅支持 WebSocket 时，该候选不可用，不根据模型名猜测。
+原生 Messages 请求保留兼容字段、`anthropic-version` 和 `anthropic-beta`，认证使用 Copilot 凭据。
+
 如果你要新增一个提供商，可以参考 [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md)。
 
 ## API 兼容面

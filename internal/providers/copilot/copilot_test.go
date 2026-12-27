@@ -39,19 +39,19 @@ func TestGetModels_PopulatesShapeCache(t *testing.T) {
 	if provider.shapeCache == nil {
 		t.Fatal("expected shapeCache to be populated after GetModels")
 	}
-	if got := provider.shapeCache["gpt-5.4"]; got != shapeResponses {
-		t.Errorf("gpt-5.4: expected shapeResponses, got %q", got)
+	if got := provider.shapeCache["gpt-5.4"]; !got.responses {
+		t.Errorf("gpt-5.4: expected Responses, got %+v", got)
 	}
 	for _, model := range []string{"grok-4.5", "grok-4.6"} {
-		if got := provider.shapeCache[model]; got != shapeResponses {
-			t.Errorf("%s: expected shapeResponses, got %q", model, got)
+		if got := provider.shapeCache[model]; !got.responses || !got.parallelTools || got.outputLimit != 128000 {
+			t.Errorf("%s: unexpected capabilities %+v", model, got)
 		}
 	}
-	if got := provider.shapeCache["claude-opus-4.7"]; got != shapeChat {
-		t.Errorf("claude-opus-4.7: expected shapeChat, got %q", got)
+	if got := provider.shapeCache["claude-opus-4.7"]; !got.chat || !got.messages {
+		t.Errorf("expected Messages and Chat, got %+v", got)
 	}
-	if got := provider.shapeCache["gpt-4o"]; got != shapeChat {
-		t.Errorf("gpt-4o: expected shapeChat, got %q", got)
+	if got := provider.shapeCache["gpt-4o"]; !got.chat {
+		t.Errorf("expected Chat, got %+v", got)
 	}
 }
 
@@ -66,68 +66,42 @@ func TestGetModels_ShapeCacheRemainsNilOnServerError(t *testing.T) {
 	provider.baseURL = server.URL
 	provider.token = "test-token"
 
-	_, _ = provider.GetModels() // error is expected; ignore it
+	if models, err := provider.GetModels(); err == nil || models != nil {
+		t.Fatal("catalog failure invented a fallback model")
+	}
 
 	if provider.shapeCache != nil {
 		t.Errorf("expected shapeCache to remain nil on server error, got %v", provider.shapeCache)
 	}
 }
 
-func TestSelectShape_CacheHit(t *testing.T) {
+func TestSelectShape_CatalogOverridesNamesAndForcedChat(t *testing.T) {
 	provider := NewGitHubCopilotProvider("test", "")
 	provider.shapeCache = modelShapeCache{
-		"gpt-5.4":         shapeResponses,
-		"claude-opus-4.7": shapeChat,
+		"gpt-5.4":  {responses: true},
+		"grok-4.5": {chat: true},
+		"opaque":   {messages: true, responses: true},
 	}
 	adapter := provider.GetAdapter().(*CopilotAdapter)
-
-	if got := adapter.selectShape("gpt-5.4", nil); got != shapeResponses {
-		t.Errorf("expected shapeResponses for gpt-5.4, got %q", got)
-	}
-	if got := adapter.selectShape("claude-opus-4.7", nil); got != shapeChat {
-		t.Errorf("expected shapeChat for claude-opus-4.7, got %q", got)
-	}
-}
-
-func TestSelectShape_ForceChatCompletionsOverridesCache(t *testing.T) {
-	provider := NewGitHubCopilotProvider("test", "")
-	provider.shapeCache = modelShapeCache{
-		"gpt-5.4":  shapeResponses,
-		"grok-4.5": shapeResponses,
-	}
-	adapter := provider.GetAdapter().(*CopilotAdapter)
-
 	force := true
 	req := &cif.CanonicalRequest{Extensions: &cif.Extensions{ForceChatCompletions: &force}}
-	if got := adapter.selectShape("gpt-5.4", req); got != shapeChat {
-		t.Errorf("expected shapeChat when ForceChatCompletions=true, got %q", got)
-	}
-	if got := adapter.selectShape("grok-4.5", req); got != shapeResponses {
-		t.Errorf("expected known Responses-only Grok model to ignore ForceChatCompletions, got %q", got)
-	}
-}
-
-func TestSelectShape_CacheMissFallsBackToHeuristic(t *testing.T) {
-	provider := NewGitHubCopilotProvider("test", "")
-	// shapeCache is nil — simulates pre-GetModels state
-	adapter := provider.GetAdapter().(*CopilotAdapter)
-
-	for _, model := range []string{"grok-4.5", "grok-4.6", "gpt-5.5"} {
-		if got := adapter.selectShape(model, nil); got != shapeResponses {
-			t.Errorf("expected shapeResponses for %s heuristic fallback, got %q", model, got)
+	for model, want := range map[string]copilotAPIShape{"gpt-5.4": shapeResponses, "grok-4.5": shapeChat, "opaque": shapeMessages, "gpt-5-mini": "", "grok-4.6": ""} {
+		req.Model = model
+		if got := adapter.forRequest(req).shape; got != want {
+			t.Errorf("%s: got %q, want %q", model, got, want)
 		}
 	}
-	if got := adapter.selectShape("claude-opus-4.7", nil); got != shapeChat {
-		t.Errorf("expected shapeChat for claude fallback, got %q", got)
-	}
 }
 
-func TestSelectShape_GPT5MiniDoesNotUseResponses(t *testing.T) {
-	provider := NewGitHubCopilotProvider("test", "")
-	adapter := provider.GetAdapter().(*CopilotAdapter)
-
-	if got := adapter.selectShape("gpt-5-mini", nil); got != shapeChat {
-		t.Errorf("expected shapeChat for gpt-5-mini, got %q", got)
+func TestSelectShape_CustomHistoryNeedsResponses(t *testing.T) {
+	profile := modelProfile{messages: true, responses: true}
+	req := &cif.CanonicalRequest{Messages: []cif.CIFMessage{cif.CIFUserMessage{Content: []cif.CIFContentPart{cif.CIFToolResultPart{ToolKind: cif.CIFToolKindCustom}}}}}
+	if profile.selectShape(req) != shapeResponses {
+		t.Fatal("custom result lost native shape")
+	}
+	profile.responses = false
+	if profile.selectShape(req) != "" {
+		t.Fatal("custom result sent to an incompatible endpoint")
 	}
 }
 
@@ -156,6 +130,7 @@ func TestConvertCIFToOpenAI_PrependsSystemPrompt(t *testing.T) {
 func TestBuildResponsesPayload_FlattensNamedToolChoice(t *testing.T) {
 	provider := NewGitHubCopilotProvider("test", "")
 	adapter := provider.GetAdapter().(*CopilotAdapter)
+	adapter.profile.parallelTools = true
 
 	payload := adapter.buildResponsesPayload(&cif.CanonicalRequest{
 		Model: "grok-4.5",
@@ -175,27 +150,6 @@ func TestBuildResponsesPayload_FlattensNamedToolChoice(t *testing.T) {
 	}
 	if _, nested := choice["function"]; nested {
 		t.Fatalf("tool_choice unexpectedly retained Chat Completions nesting: %#v", choice)
-	}
-}
-
-func TestUnsupportedChatCompletionsModel(t *testing.T) {
-	adapter := &CopilotAdapter{}
-	for _, tc := range []struct {
-		name string
-		err  *copilotAPIError
-		want bool
-	}{
-		{
-			name: "explicit unsupported API",
-			err:  &copilotAPIError{statusCode: http.StatusBadRequest, body: []byte(`{"error":{"code":"unsupported_api_for_model"}}`)},
-			want: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := adapter.isUnsupportedChatCompletionsModel(tc.err); got != tc.want {
-				t.Fatalf("isUnsupportedChatCompletionsModel() = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
@@ -258,7 +212,7 @@ func TestCopilotAdapter_ShapeCacheDrivesRouting(t *testing.T) {
 			provider := NewGitHubCopilotProvider("test", "")
 			provider.baseURL = server.URL
 			provider.token = "test-token"
-			provider.shapeCache = modelShapeCache{tc.model: tc.shape}
+			provider.shapeCache = modelShapeCache{tc.model: {responses: tc.shape == shapeResponses, chat: tc.shape == shapeChat}}
 			adapter := provider.GetAdapter().(*CopilotAdapter)
 
 			_, err := adapter.Execute(context.Background(), &cif.CanonicalRequest{

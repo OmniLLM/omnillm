@@ -58,14 +58,13 @@ func (e *Executor) PrepareCandidates(attempt Attempt, request *cif.CanonicalRequ
 		candidateProviders = reordered
 	}
 
-	attemptRequest := *request
-	attemptRequest.Model = attempt.RequestedModel
-	if attempt.ProviderID == "" && attempt.NormalizedModel != attemptRequest.Model {
-		attemptRequest.Model = attempt.NormalizedModel
-	}
-
 	prepared := make([]PreparedCandidate, 0, len(candidateProviders))
 	for _, provider := range candidateProviders {
+		attemptRequest := *request
+		attemptRequest.Model = attempt.RequestedModel
+		if attempt.ProviderID == "" && provider.GetID() != string(types.ProviderGitHubCopilot) && attempt.NormalizedModel != "" {
+			attemptRequest.Model = attempt.NormalizedModel
+		}
 		candidate, err := e.BuildCandidate(provider, &attemptRequest)
 		if err != nil {
 			continue

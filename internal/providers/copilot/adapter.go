@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"omnillm/internal/cif"
-	"omnillm/internal/lib/modelrouting"
-	"omnillm/internal/providers/shared"
 	"omnillm/internal/providers/types"
 
 	"github.com/rs/zerolog"
@@ -44,94 +42,57 @@ func (a *CopilotAdapter) GetProvider() types.Provider {
 }
 
 func (a *CopilotAdapter) Execute(ctx context.Context, request *cif.CanonicalRequest) (*cif.CanonicalResponse, error) {
-	model := ""
-	if request != nil {
-		model = a.RemapModel(request.Model)
+	if request == nil {
+		return nil, errors.New("missing Copilot request")
 	}
-	shape := a.selectShape(model, request)
-	switch shape {
+	a = a.forRequest(request)
+	switch a.shape {
+	case shapeMessages:
+		body, err := a.sendMessages(ctx, request, false)
+		if err != nil {
+			return nil, err
+		}
+		defer body.Close()
+		return parseMessagesResponse(body)
 	case shapeResponses:
 		return a.executeResponses(ctx, request)
-	default:
+	case shapeChat:
 		return a.executeOpenAI(ctx, request)
+	default:
+		return nil, fmt.Errorf("Copilot model %q has no compatible advertised HTTP endpoint", request.Model)
 	}
 }
 
 func (a *CopilotAdapter) ExecuteStream(ctx context.Context, request *cif.CanonicalRequest) (<-chan cif.CIFStreamEvent, error) {
-	if a.shouldBufferAnthropicStreaming(request) {
-		var started time.Time
-		if debugEnabled() {
-			started = time.Now()
-		}
-		response, err := a.Execute(ctx, request)
+	if request == nil {
+		return nil, errors.New("missing Copilot request")
+	}
+	a = a.forRequest(request)
+	switch a.shape {
+	case shapeMessages:
+		body, err := a.sendMessages(ctx, request, true)
 		if err != nil {
 			return nil, err
 		}
-		if debugEnabled() {
-			logCopilotElapsed(a.provider.GetInstanceID(), "buffered-anthropic-stream", request.Model, started, "Copilot buffered Anthropic streaming")
-		}
-		return shared.StreamResponse(response), nil
-	}
-
-	model := ""
-	if request != nil {
-		model = a.RemapModel(request.Model)
-	}
-	switch a.selectShape(model, request) {
+		return streamMessages(ctx, body), nil
 	case shapeResponses:
 		return a.executeResponsesStream(ctx, request)
-	default:
+	case shapeChat:
 		return a.executeOpenAIStream(ctx, request)
+	default:
+		return nil, fmt.Errorf("Copilot model %q has no compatible advertised HTTP endpoint", request.Model)
 	}
-}
-
-func (a *CopilotAdapter) shouldBufferAnthropicStreaming(request *cif.CanonicalRequest) bool {
-	if request == nil || request.Extensions == nil || request.Extensions.InboundAPIShape == nil {
-		return false
-	}
-
-	if !strings.EqualFold(strings.TrimSpace(*request.Extensions.InboundAPIShape), "anthropic") {
-		return false
-	}
-
-	// Copilot's Claude chat-completions stream carries valid incremental tool_calls,
-	// while the buffered non-streaming path can collapse into stop_reason=tool_use
-	// without an actual tool block. Preserve native streaming for Claude models.
-	model := a.RemapModel(request.Model)
-	return !strings.Contains(strings.ToLower(model), "claude")
-}
-
-func (a *CopilotAdapter) forceChatCompletions(request *cif.CanonicalRequest) bool {
-	return request != nil &&
-		request.Extensions != nil &&
-		request.Extensions.ForceChatCompletions != nil &&
-		*request.Extensions.ForceChatCompletions
-}
-
-// isUnsupportedChatCompletionsModel detects Copilot's
-// `unsupported_api_for_model` 400 so we can fall back to /responses.
-func (a *CopilotAdapter) isUnsupportedChatCompletionsModel(apiErr *copilotAPIError) bool {
-	if apiErr == nil || apiErr.statusCode != http.StatusBadRequest {
-		return false
-	}
-	var payload copilotErrorEnvelope
-	if err := json.Unmarshal(apiErr.body, &payload); err == nil {
-		if payload.Error.Code == "unsupported_api_for_model" {
-			return true
-		}
-		if strings.Contains(strings.ToLower(payload.Error.Message), "/chat/completions") {
-			return true
-		}
-	}
-	return strings.Contains(strings.ToLower(string(apiErr.body)), "unsupported_api_for_model")
 }
 
 func (a *CopilotAdapter) RemapModel(canonicalModel string) string {
-	return modelrouting.NormalizeModelName(canonicalModel)
+	if a.profile.id != "" {
+		return a.profile.id
+	}
+	return strings.TrimSpace(canonicalModel)
 }
 
-func (a *CopilotAdapter) chatCompletionsClient(model string, stream bool) (*http.Client, time.Duration) {
-	if strings.Contains(strings.ToLower(a.RemapModel(model)), "claude") {
+func (a *CopilotAdapter) generationClient(stream bool) (*http.Client, time.Duration) {
+	if a.profile.messages {
 		if stream {
 			return copilotClaudeClient, copilotClaudeHeaderTimeout
 		}
@@ -201,18 +162,17 @@ func (a *CopilotAdapter) executeOpenAIWithRetry(ctx context.Context, request *ci
 	}
 
 	url := fmt.Sprintf("%s/chat/completions", a.provider.GetBaseURL())
-	log.Trace().Str("url", url).RawJSON("payload", reqBody).Msg("outbound proxy request payload")
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	for k, v := range a.requestHeaders(request) {
-		req.Header.Set(k, v)
+	if err := a.setRequestHeaders(req, request); err != nil {
+		return nil, err
 	}
 
 	started := time.Now()
-	client, budget := a.chatCompletionsClient(request.Model, false)
+	client, budget := a.generationClient(false)
 	resp, err := client.Do(req)
 	elapsed := time.Since(started)
 	if debugEnabled() {
@@ -246,13 +206,6 @@ func (a *CopilotAdapter) executeOpenAIWithRetry(ctx context.Context, request *ci
 				}
 			}
 		}
-		if !a.forceChatCompletions(request) && a.isUnsupportedChatCompletionsModel(apiErr) {
-			log.Info().
-				Str("model", request.Model).
-				Str("provider", a.provider.GetInstanceID()).
-				Msg("Copilot model requires responses API, retrying request")
-			return a.executeResponses(ctx, request)
-		}
 		return nil, apiErr
 	}
 
@@ -279,19 +232,18 @@ func (a *CopilotAdapter) executeOpenAIStreamWithRetry(ctx context.Context, reque
 	}
 
 	url := fmt.Sprintf("%s/chat/completions", a.provider.GetBaseURL())
-	log.Trace().Str("url", url).RawJSON("payload", reqBody).Msg("outbound proxy request payload")
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	for k, v := range a.requestHeaders(request) {
-		req.Header.Set(k, v)
+	if err := a.setRequestHeaders(req, request); err != nil {
+		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 
 	started := time.Now()
-	client, budget := a.chatCompletionsClient(request.Model, true)
+	client, budget := a.generationClient(true)
 	resp, err := client.Do(req)
 	elapsed := time.Since(started)
 	if debugEnabled() {
@@ -327,13 +279,6 @@ func (a *CopilotAdapter) executeOpenAIStreamWithRetry(ctx context.Context, reque
 				}
 			}
 		}
-		if !a.forceChatCompletions(request) && a.isUnsupportedChatCompletionsModel(apiErr) {
-			log.Info().
-				Str("model", request.Model).
-				Str("provider", a.provider.GetInstanceID()).
-				Msg("Copilot model requires responses API for streaming, retrying request")
-			return a.executeResponsesStream(ctx, request)
-		}
 		return nil, apiErr
 	}
 
@@ -359,10 +304,22 @@ func (a *CopilotAdapter) shouldRetryAfterAuthError(request *cif.CanonicalRequest
 	return apiErr != nil && apiErr.IsAuthenticationError() && a.provider.githubToken != ""
 }
 
-func (a *CopilotAdapter) requestHeaders(request *cif.CanonicalRequest) map[string]string {
-	headers := a.provider.GetHeaders(a.requestUsesVision(request))
-	headers["X-Initiator"] = a.requestInitiator(request)
-	return headers
+func (a *CopilotAdapter) setRequestHeaders(req *http.Request, request *cif.CanonicalRequest) error {
+	token, err := a.provider.currentToken()
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		return errors.New("Copilot provider not authenticated")
+	}
+	if a.bound && a.generation != a.provider.CredentialGeneration() {
+		return errors.New("Copilot credentials changed after endpoint selection")
+	}
+	for k, v := range copilotHeaders(token, a.requestUsesVision(request)) {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("X-Initiator", a.requestInitiator(request))
+	return nil
 }
 
 func (a *CopilotAdapter) requestUsesVision(request *cif.CanonicalRequest) bool {

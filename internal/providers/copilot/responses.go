@@ -81,25 +81,21 @@ func (a *CopilotAdapter) buildResponsesPayload(request *cif.CanonicalRequest, st
 		payload["instructions"] = system
 	}
 
-	if !shared.IsReasoningModel(model) {
-		if request.Temperature != nil {
-			payload["temperature"] = *request.Temperature
-		}
-		if request.TopP != nil {
-			payload["top_p"] = *request.TopP
-		}
+	if request.PreviousResponseID != nil {
+		payload["previous_response_id"] = *request.PreviousResponseID
+	}
+	if request.ResponseFormat != nil {
+		payload["text"] = map[string]any{"format": request.ResponseFormat}
+	}
+	if request.Temperature != nil {
+		payload["temperature"] = *request.Temperature
+	}
+	if request.TopP != nil {
+		payload["top_p"] = *request.TopP
 	}
 
 	if request.MaxTokens != nil && *request.MaxTokens > 0 {
-		if copilotModelUsesMaxCompletionTokens(model) {
-			payload["max_completion_tokens"] = *request.MaxTokens
-		} else {
-			maxOut := *request.MaxTokens
-			if maxOut < 16 {
-				maxOut = 16
-			}
-			payload["max_output_tokens"] = maxOut
-		}
+		payload["max_output_tokens"] = *request.MaxTokens
 	}
 
 	if request.UserID != nil {
@@ -107,7 +103,9 @@ func (a *CopilotAdapter) buildResponsesPayload(request *cif.CanonicalRequest, st
 	}
 
 	if len(request.Tools) > 0 {
-		payload["parallel_tool_calls"] = true
+		if a.profile.parallelTools {
+			payload["parallel_tool_calls"] = true
+		}
 		tools := make([]map[string]any, 0, len(request.Tools))
 		for _, tool := range request.Tools {
 			item := map[string]any{
@@ -132,15 +130,7 @@ func (a *CopilotAdapter) buildResponsesPayload(request *cif.CanonicalRequest, st
 
 	if request.ToolChoice != nil {
 		if tc := shared.ConvertCanonicalToolChoiceToOpenAI(request.ToolChoice); tc != nil {
-			model := payload["model"].(string)
-			// Reasoning models reject tool_choice with specific function names.
-			if shared.IsReasoningModel(model) {
-				if _, isString := tc.(string); isString {
-					payload["tool_choice"] = tc
-				}
-			} else {
-				payload["tool_choice"] = normalizeResponsesToolChoice(tc)
-			}
+			payload["tool_choice"] = normalizeResponsesToolChoice(tc)
 		}
 	}
 
@@ -431,7 +421,6 @@ func (a *CopilotAdapter) executeResponsesWithRetry(ctx context.Context, request 
 	}
 
 	url := fmt.Sprintf("%s/responses", a.provider.GetBaseURL())
-	log.Trace().Str("url", url).RawJSON("payload", body).Msg("outbound copilot responses request")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(body))
 	if err != nil {
@@ -442,8 +431,8 @@ func (a *CopilotAdapter) executeResponsesWithRetry(ctx context.Context, request 
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewBuffer(snapshot)), nil
 	}
-	for k, v := range a.requestHeaders(request) {
-		req.Header.Set(k, v)
+	if err := a.setRequestHeaders(req, request); err != nil {
+		return nil, err
 	}
 
 	started := time.Now()
@@ -469,8 +458,8 @@ func (a *CopilotAdapter) executeResponsesWithRetry(ctx context.Context, request 
 			case worthRetryingAfter(elapsed, copilotResponsesBudget()):
 				retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(snapshot))
 				if rerr == nil {
-					for k, v := range a.requestHeaders(request) {
-						retryReq.Header.Set(k, v)
+					if err := a.setRequestHeaders(retryReq, request); err != nil {
+						return nil, err
 					}
 					log.Warn().Err(err).Str("url", url).Dur("elapsed", elapsed).Msg("copilot: retrying timed-out /responses request once")
 					resp, err = copilotResponsesClient.Do(retryReq)
@@ -514,14 +503,13 @@ func (a *CopilotAdapter) executeResponsesStreamWithRetry(ctx context.Context, re
 	}
 
 	url := fmt.Sprintf("%s/responses", a.provider.GetBaseURL())
-	log.Trace().Str("url", url).RawJSON("payload", body).Msg("outbound copilot responses stream request")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(body))
 	if err != nil {
 		return nil, fmt.Errorf("copilot: create responses stream request: %w", err)
 	}
-	for k, v := range a.requestHeaders(request) {
-		req.Header.Set(k, v)
+	if err := a.setRequestHeaders(req, request); err != nil {
+		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 

@@ -4,38 +4,71 @@ import (
 	"strings"
 
 	"omnillm/internal/cif"
-	"omnillm/internal/providers/shared"
+	"omnillm/internal/providers/types"
 )
 
-// selectShape returns the copilotAPIShape to use for the given (already
-// remapped) model name and incoming request.
-//
-// Priority order:
-//  1. ForceChatCompletions extension → shapeChat
-//  2. Model found in shapeCache → use cached shape
-//  3. Cache miss / nil cache → fall back to IsGPT5Family heuristic
-func (a *CopilotAdapter) selectShape(model string, request *cif.CanonicalRequest) copilotAPIShape {
-	// Normalize once; use the same key for cache lookup and heuristic.
-	normalized := strings.ToLower(strings.TrimSpace(model))
-	if isKnownResponsesOnlyModelKey(normalized) {
-		return shapeResponses
-	}
-	if a.forceChatCompletions(request) {
-		return shapeChat
-	}
-
-	if shape, ok := a.provider.lookupShape(normalized); ok {
-		return shape
-	}
-
-	// Cache miss: fall back to family heuristics so the provider works
-	// before GetModels() has been called.
-	if shared.IsGPT5Family(normalized) && !strings.Contains(normalized, "-mini") {
-		return shapeResponses
-	}
-	return shapeChat
+// BindRequest freezes a single catalog decision for logging, execution and retries.
+func (a *CopilotAdapter) BindRequest(request *cif.CanonicalRequest) types.ProviderAdapter {
+	return a.forRequest(request)
 }
 
-func isKnownResponsesOnlyModelKey(model string) bool {
-	return model == "grok-4.5" || model == "grok-4.6"
+func (a *CopilotAdapter) forRequest(request *cif.CanonicalRequest) *CopilotAdapter {
+	if a.bound {
+		return a
+	}
+	p := a.provider
+	p.mu.RLock()
+	profile := p.shapeCache[strings.TrimSpace(request.Model)]
+	generation := p.generation
+	p.mu.RUnlock()
+	return &CopilotAdapter{provider: p, profile: profile, shape: profile.selectShape(request), generation: generation, bound: true}
+}
+
+func (a *CopilotAdapter) UpstreamAPI(request *cif.CanonicalRequest, _ string) string {
+	return string(a.forRequest(request).shape)
+}
+
+func (p modelProfile) selectShape(request *cif.CanonicalRequest) copilotAPIShape {
+	if requiresResponses(request) {
+		if p.responses {
+			return shapeResponses
+		}
+		return ""
+	}
+	if p.messages {
+		return shapeMessages
+	}
+	if p.responses {
+		return shapeResponses
+	}
+	if p.chat {
+		return shapeChat
+	}
+	return ""
+}
+
+func requiresResponses(request *cif.CanonicalRequest) bool {
+	if request.PreviousResponseID != nil && *request.PreviousResponseID != "" {
+		return true
+	}
+	for _, tool := range request.Tools {
+		if tool.ToolKind == cif.CIFToolKindCustom {
+			return true
+		}
+	}
+	for _, message := range request.Messages {
+		for _, part := range messageContentParts(message) {
+			switch v := part.(type) {
+			case cif.CIFToolCallPart:
+				if v.ToolKind == cif.CIFToolKindCustom {
+					return true
+				}
+			case cif.CIFToolResultPart:
+				if v.ToolKind == cif.CIFToolKindCustom {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
