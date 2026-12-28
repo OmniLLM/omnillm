@@ -23,6 +23,8 @@ Never directly edit requirement content under `openspec/specs/**`; update it thr
 
 # Agent client compatibility
 
-Changes that affect request ingestion, CIF tool calls/results, provider transforms, or response streaming MUST verify multi-turn tool use for all supported coding-agent clients: Claude Code, Codex CLI, Droid, and GitHub Copilot CLI custom-provider mode. Add deterministic regression coverage for every affected API shape and, when the corresponding client and local model configuration are available, run a bounded live smoke test that performs at least five sequential native tool calls, observes each result before issuing the next call, reaches a terminal continuation response, and exits successfully. Record sanitized call/result counts and terminal evidence; record skipped live clients with the concrete reason. Deterministic coverage remains mandatory.
+Changes affecting request ingestion, CIF tool calls/results, tool translation, provider transforms, prompt-cache controls, or response streaming MUST verify Claude Code (Claude models only), Codex CLI (GPT models only), Droid, GitHub Copilot CLI custom-provider mode, OpenCode, and Grok Build CLI. Add deterministic coverage for every affected shape. For each available client with a compatible local model route, verify five sequential native tool calls, each result observed before the next call, a terminal continuation without a sixth call, and a successful exit.
+
+Follow [Coding-agent verification](CONTRIBUTING.md#coding-agent-verification) to record live evidence or concrete prerequisite skips in `client-verification.json` beside the affected change's `tasks.md`. Do not substitute another model family or report a simulated provider as live inference.
 
 The CI `spec` job and `scripts/spec-gate.ts` enforce this policy. `SPEC-EXEMPT: <substantive reason>` is reserved for urgent security fixes and reverts, is printed prominently in CI, and requires a follow-up spec change.

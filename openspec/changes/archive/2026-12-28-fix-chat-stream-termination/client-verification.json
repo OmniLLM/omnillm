@@ -1,0 +1,74 @@
+[
+  {"client": "claude-code", "mode": "live", "status": "skip", "reason": "no-authenticated-model-route"},
+  {"client": "codex-cli", "mode": "live", "status": "skip", "reason": "no-authenticated-model-route"},
+  {"client": "droid", "mode": "live", "status": "skip", "reason": "no-authenticated-model-route"},
+  {"client": "github-copilot-cli-custom-provider", "mode": "live", "status": "skip", "reason": "no-authenticated-model-route"},
+  {"client": "opencode", "mode": "live", "status": "skip", "reason": "no-authenticated-model-route"},
+  {"client": "grok-build-cli", "mode": "live", "status": "skip", "reason": "no-authenticated-model-route"},
+  {
+    "client": "claude-code",
+    "mode": "simulated",
+    "status": "pass",
+    "route": "/v1/messages",
+    "model": "claude-sonnet-4.6",
+    "nativeCalls": 5,
+    "observedResults": 5,
+    "events": ["call:1", "result:1", "call:2", "result:2", "call:3", "result:3", "call:4", "result:4", "call:5", "result:5", "terminal"],
+    "exitCode": 0
+  },
+  {
+    "client": "codex-cli",
+    "mode": "simulated",
+    "status": "pass",
+    "route": "/v1/responses",
+    "model": "gpt-5.4",
+    "nativeCalls": 5,
+    "observedResults": 5,
+    "events": ["call:1", "result:1", "call:2", "result:2", "call:3", "result:3", "call:4", "result:4", "call:5", "result:5", "terminal"],
+    "exitCode": 0
+  },
+  {
+    "client": "droid",
+    "mode": "simulated",
+    "status": "pass",
+    "route": "/v1/responses",
+    "model": "gpt-5.4",
+    "nativeCalls": 5,
+    "observedResults": 5,
+    "events": ["call:1", "result:1", "call:2", "result:2", "call:3", "result:3", "call:4", "result:4", "call:5", "result:5", "terminal"],
+    "exitCode": 0
+  },
+  {
+    "client": "github-copilot-cli-custom-provider",
+    "mode": "simulated",
+    "status": "pass",
+    "route": "/v1/chat/completions",
+    "model": "compatibility-model",
+    "nativeCalls": 5,
+    "observedResults": 5,
+    "events": ["call:1", "result:1", "call:2", "result:2", "call:3", "result:3", "call:4", "result:4", "call:5", "result:5", "terminal"],
+    "exitCode": 0
+  },
+  {
+    "client": "opencode",
+    "mode": "simulated",
+    "status": "pass",
+    "route": "/v1/chat/completions",
+    "model": "compatibility-model",
+    "nativeCalls": 5,
+    "observedResults": 5,
+    "events": ["call:1", "result:1", "call:2", "result:2", "call:3", "result:3", "call:4", "result:4", "call:5", "result:5", "terminal"],
+    "exitCode": 0
+  },
+  {
+    "client": "grok-build-cli",
+    "mode": "simulated",
+    "status": "pass",
+    "route": "/v1/chat/completions",
+    "model": "compatibility-model",
+    "nativeCalls": 5,
+    "observedResults": 5,
+    "events": ["call:1", "result:1", "call:2", "result:2", "call:3", "result:3", "call:4", "result:4", "call:5", "result:5", "terminal"],
+    "exitCode": 0
+  }
+]

@@ -62,7 +62,7 @@ The gateway SHALL apply an optional post-authentication proxy concurrency limit 
 - **THEN** the slot is released before recovery completes
 
 ### Requirement: Dialect-specific streaming
-The gateway SHALL stream server-sent events in the vocabulary of the requested API dialect and SHALL flush events as produced.
+The gateway SHALL stream server-sent events in the vocabulary of the requested API dialect and SHALL flush events as produced. For a connected caller a Chat Completions upstream failure after output begins MUST produce one in-band failure, never a successful terminal event, a retry, or an exact-response cache entry.
 
 #### Scenario: OpenAI completion
 - **WHEN** an OpenAI stream completes
@@ -75,6 +75,14 @@ The gateway SHALL stream server-sent events in the vocabulary of the requested A
 #### Scenario: Mid-stream error
 - **WHEN** upstream failure occurs after response headers are committed
 - **THEN** an in-band dialect error event is emitted instead of changing HTTP status
+
+#### Scenario: Chat upstream failure through multiple dialects
+- **WHEN** a Chat Completions provider sends an error or truncates an answer after output has started
+- **THEN** Chat Completions emits an error object without `[DONE]`, Messages emits `error` without `message_stop`, Responses emits `response.failed` without `response.completed`, and Gemini emits an error without a successful finish reason
+
+#### Scenario: Partial answer cannot be replayed
+- **WHEN** a caller repeats an otherwise cacheable request after an upstream stream failed with partial content
+- **THEN** the failed stream has not populated the response cache and the new request can execute upstream
 
 ### Requirement: Structured errors
 The gateway SHALL return stable JSON error envelopes with human-readable messages, machine-readable types, and status codes reflecting client format, authentication, overload, or upstream failure.

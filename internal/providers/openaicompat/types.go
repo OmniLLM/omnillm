@@ -4,7 +4,10 @@
 // importing each other.
 package openaicompat
 
-import "omnillm/internal/cif"
+import (
+	"omnillm/internal/cif"
+	"omnillm/internal/providers/shared"
+)
 
 // ─── Outbound request ─────────────────────────────────────────────────────────
 
@@ -105,54 +108,10 @@ type Choice struct {
 	FinishReason string  `json:"finish_reason"`
 }
 
-type PromptTokensDetails struct {
-	CachedTokens int `json:"cached_tokens"`
-}
-
-// Usage contains token-count statistics.
-type Usage struct {
-	PromptTokens        int                  `json:"prompt_tokens"`
-	CompletionTokens    int                  `json:"completion_tokens"`
-	TotalTokens         int                  `json:"total_tokens"`
-	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
-}
-
-// ─── Streaming chunks ─────────────────────────────────────────────────────────
-
-// StreamChunk is one SSE data payload in a streaming response.
-type StreamChunk struct {
-	ID      string         `json:"id"`
-	Model   string         `json:"model"`
-	Choices []StreamChoice `json:"choices"`
-	Usage   *Usage         `json:"usage,omitempty"`
-}
-
-// StreamChoice is one streaming candidate within a chunk.
-type StreamChoice struct {
-	Index        int          `json:"index"`
-	Delta        MessageDelta `json:"delta"`
-	FinishReason string       `json:"finish_reason"`
-}
-
-// MessageDelta carries the incremental content within a streaming chunk.
-type MessageDelta struct {
-	Role             string          `json:"role,omitempty"`
-	Content          string          `json:"content,omitempty"`
-	ReasoningContent string          `json:"reasoning_content,omitempty"` // Qwen3 thinking
-	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
-}
-
-// ToolCallDelta is an incremental tool-call update in a streaming chunk.
-type ToolCallDelta struct {
-	Index    int                   `json:"index"`
-	ID       string                `json:"id,omitempty"`
-	CallID   string                `json:"call_id,omitempty"` // DashScope alias for id
-	Type     string                `json:"type,omitempty"`
-	Function FunctionCallDeltaSpec `json:"function"`
-}
-
-// FunctionCallDeltaSpec carries partial function-call data in a streaming chunk.
-type FunctionCallDeltaSpec struct {
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"` // partial JSON
-}
+type PromptTokensDetails = shared.OpenAIPromptTokensDetails
+type Usage = shared.OpenAIUsage
+type StreamChunk = shared.OpenAIStreamChunk
+type StreamChoice = shared.OpenAIStreamChoice
+type MessageDelta = shared.OpenAIMessageDelta
+type ToolCallDelta = shared.OpenAIToolCallDelta
+type FunctionCallDeltaSpec = shared.OpenAIFunctionCallDelta

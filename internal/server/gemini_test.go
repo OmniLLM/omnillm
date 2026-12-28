@@ -112,10 +112,10 @@ func TestGeminiCopilotToolLoops(t *testing.T) {
 				var replies []string
 				for i := range exchanges {
 					exchanges[i].ID = "toolu_" + exchanges[i].ID
-					replies = append(replies, copilotWireReply(t, path, stream, &exchanges[i]))
+					replies = append(replies, copilotWireReply(t, testcompat.Model, path, stream, &exchanges[i]))
 				}
-				replies = append(replies, copilotWireReply(t, path, stream, nil))
-				id, requests := registerCopilotScript(t, []string{path}, path, 200, replies)
+				replies = append(replies, copilotWireReply(t, testcompat.Model, path, stream, nil))
+				id, requests := registerCopilotScript(t, testcompat.Model, []string{path}, path, 200, replies)
 				srv := newTestServer(t)
 				defer srv.Close()
 				action := "generateContent"

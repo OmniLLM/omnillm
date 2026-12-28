@@ -864,12 +864,40 @@ func TestDebugCmdWritesToCommandOutput(t *testing.T) {
 	}
 }
 
-func TestNewClientDefaultServer(t *testing.T) {
-	t.Setenv("OMNILLM_SERVER", "")
-	t.Setenv("OMNILLM_API_KEY", "")
-
-	const expectedDefault = "http://127.0.0.1:5000"
-	_ = expectedDefault // guard against renaming without updating
+func TestNewClientServerPrecedence(t *testing.T) {
+	const local = "http://127.0.0.1:5000"
+	const fromEnv = "http://127.0.0.1:5100"
+	const custom = "http://127.0.0.1:5200"
+	for _, tc := range []struct {
+		name, registered, env, flag, want string
+	}{
+		{"root without flag", "", "", "", local},
+		{"production default", local, "", "", local},
+		{"registered test server", custom, "", "", custom},
+		{"environment beats default", local, fromEnv + "/", "", fromEnv},
+		{"explicit override", local, fromEnv, "--server=" + custom + "///", custom},
+		{"explicit default", local, fromEnv, "--server=" + local, local},
+		{"empty flag", local, fromEnv, "--server=", fromEnv},
+		{"empty flag and environment", local, "", "--server=", local},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OMNILLM_SERVER", tc.env)
+			root := &cobra.Command{Use: "root"}
+			if tc.registered != "" {
+				root.PersistentFlags().String("server", tc.registered, "")
+			}
+			child := &cobra.Command{Use: "child"}
+			root.AddCommand(child)
+			if tc.flag != "" {
+				if err := child.ParseFlags([]string{tc.flag}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := NewClient(child).BaseURL; got != tc.want {
+				t.Fatalf("server=%q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // ─── Cobra-level flag validation ─────────────────────────────────────────────

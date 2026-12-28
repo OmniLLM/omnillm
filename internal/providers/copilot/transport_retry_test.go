@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"omnillm/internal/cif"
+	"omnillm/internal/providers/shared"
 )
 
 // --- Task 1.3: classifier ---------------------------------------------------
@@ -224,10 +226,33 @@ func TestStream_MidStreamFailureIsNotRetried(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream setup should succeed: %v", err)
 	}
-	drain(t, ch)
+	if _, err := shared.CollectStream(ch); err == nil {
+		t.Fatal("mid-stream failure returned a successful answer")
+	}
 
 	if got := atomic.LoadInt64(&attempts); got != 1 {
 		t.Fatalf("upstream attempts = %d, want exactly 1: output was already delivered and must never be replayed", got)
+	}
+}
+
+func TestChatStreamFinalToolRestoresName(t *testing.T) {
+	const name = "workspace.lookup"
+	stream := fmt.Sprintf(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":%q,"arguments":"{\"n\":1}"}}]},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3}}
+
+data: [DONE]
+`, normalizeCopilotToolName(name))
+	events := make(chan cif.CIFStreamEvent)
+	mapper := newCopilotToolNameMapper(&cif.CanonicalRequest{Tools: []cif.CIFTool{{Name: name}}})
+	go (&CopilotAdapter{}).parseOpenAISSE(t.Context(), io.NopCloser(strings.NewReader(stream)), events, mapper)
+	resp, err := shared.CollectStream(events)
+	if err != nil || len(resp.Content) != 1 || resp.StopReason != cif.StopReasonToolUse || resp.Usage == nil || resp.Usage.InputTokens != 8 {
+		t.Fatalf("unexpected tool response: %#v, %v", resp, err)
+	}
+	call, ok := resp.Content[0].(cif.CIFToolCallPart)
+	if !ok || call.ToolCallID != "call_1" || call.ToolName != name || call.ToolArguments["n"] != 1.0 {
+		t.Fatalf("tool call = %#v", resp.Content[0])
 	}
 }
 

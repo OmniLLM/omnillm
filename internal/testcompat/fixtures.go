@@ -37,6 +37,7 @@ type ToolExchange struct {
 
 type ClientCacheFixture struct {
 	Name      string
+	Model     string
 	Endpoint  string
 	Headers   map[string]string
 	Request   json.RawMessage
@@ -82,35 +83,60 @@ func AgenticScenario() Scenario {
 // five associated results, and the terminal continuation prompt; a provider
 // response to the request must therefore contain no sixth call.
 func ClientCacheFixtures() []ClientCacheFixture {
+	const claudeModel = "claude-sonnet-4-6"
+	const codexModel = "gpt-5.4"
 	scenario := AgenticScenario()
 	codexExchanges := customToolExchanges("exec", "functions", "command")
 	droidExchanges := customToolExchanges(DroidToolName, "", "patch")
 	return []ClientCacheFixture{
 		{
 			Name:      "claude-code",
+			Model:     claudeModel,
 			Endpoint:  "/v1/messages",
 			Headers:   map[string]string{"anthropic-version": "2023-06-01"},
-			Request:   AnthropicRequest(scenario, false),
+			Request:   anthropicRequest(scenario, false, claudeModel),
 			Exchanges: scenario.Exchanges,
 		},
 		{
 			Name:      "github-copilot-cli-custom-provider",
+			Model:     Model,
 			Endpoint:  "/v1/chat/completions",
 			Request:   ChatCompletionsRequest(scenario, false),
 			Exchanges: scenario.Exchanges,
 		},
 		{
 			Name:      "codex-cli",
+			Model:     codexModel,
 			Endpoint:  "/v1/responses",
-			Request:   customToolResponsesRequest(codexExchanges, false),
+			Request:   customToolResponsesRequest(codexExchanges, codexModel),
 			Exchanges: codexExchanges,
 		},
 		{
 			Name:      "droid",
+			Model:     Model,
 			Endpoint:  "/v1/responses",
-			Request:   customToolResponsesRequest(droidExchanges, false),
+			Request:   customToolResponsesRequest(droidExchanges, Model),
 			Exchanges: droidExchanges,
 		},
+		chatClientFixture("opencode", "read", "filePath"),
+		chatClientFixture("grok-build-cli", "read_file", "path"),
+	}
+}
+
+func chatClientFixture(client, tool, pathField string) ClientCacheFixture {
+	var scenario Scenario
+	for i := 1; i <= MinimumSequentialToolCalls; i++ {
+		scenario.Exchanges = append(scenario.Exchanges, ToolExchange{
+			ID:        fmt.Sprintf("call_%s_%d", client, i),
+			Name:      tool,
+			Arguments: map[string]interface{}{pathField: fmt.Sprintf("%s/step-%d.txt", client, i)},
+			Result:    fmt.Sprintf("%s-result-%d", client, i),
+		})
+	}
+	return ClientCacheFixture{
+		Name: client, Model: Model, Endpoint: "/v1/chat/completions",
+		Request:   chatCompletionsRequest(scenario, false, tool, pathField),
+		Exchanges: scenario.Exchanges,
 	}
 }
 
@@ -131,7 +157,7 @@ func customToolExchanges(name, namespace, inputLabel string) []ToolExchange {
 	return exchanges
 }
 
-func customToolResponsesRequest(exchanges []ToolExchange, stream bool) json.RawMessage {
+func customToolResponsesRequest(exchanges []ToolExchange, model string) json.RawMessage {
 	first := exchanges[0]
 	input := []interface{}{map[string]interface{}{"type": "message", "role": "user", "content": InitialPrompt}}
 	for _, exchange := range exchanges {
@@ -160,8 +186,8 @@ func customToolResponsesRequest(exchanges []ToolExchange, stream bool) json.RawM
 		tool["namespace"] = first.Namespace
 	}
 	return marshal(map[string]interface{}{
-		"model":  Model,
-		"stream": stream,
+		"model":  model,
+		"stream": false,
 		"input":  input,
 		"tools":  []interface{}{tool},
 	})
@@ -210,6 +236,10 @@ func CanonicalMessages(s Scenario) []cif.CIFMessage {
 }
 
 func ChatCompletionsRequest(s Scenario, stream bool) json.RawMessage {
+	return chatCompletionsRequest(s, stream, "Read", "file_path")
+}
+
+func chatCompletionsRequest(s Scenario, stream bool, tool, pathField string) json.RawMessage {
 	messages := []interface{}{map[string]interface{}{"role": "user", "content": InitialPrompt}}
 	for _, x := range s.Exchanges {
 		args, _ := json.Marshal(x.Arguments)
@@ -217,10 +247,14 @@ func ChatCompletionsRequest(s Scenario, stream bool) json.RawMessage {
 		messages = append(messages, assistant, map[string]interface{}{"role": "tool", "tool_call_id": x.ID, "content": x.Result})
 	}
 	messages = append(messages, map[string]interface{}{"role": "user", "content": FinalPrompt})
-	return marshal(map[string]interface{}{"model": Model, "stream": stream, "messages": messages, "tools": chatTools()})
+	return marshal(map[string]interface{}{"model": Model, "stream": stream, "messages": messages, "tools": chatTools(tool, pathField)})
 }
 
 func AnthropicRequest(s Scenario, stream bool) json.RawMessage {
+	return anthropicRequest(s, stream, Model)
+}
+
+func anthropicRequest(s Scenario, stream bool, model string) json.RawMessage {
 	messages := []interface{}{map[string]interface{}{"role": "user", "content": []interface{}{map[string]interface{}{"type": "text", "text": InitialPrompt}}}}
 	for _, x := range s.Exchanges {
 		assistantContent := []interface{}{}
@@ -237,7 +271,7 @@ func AnthropicRequest(s Scenario, stream bool) json.RawMessage {
 		)
 	}
 	messages = append(messages, map[string]interface{}{"role": "user", "content": []interface{}{map[string]interface{}{"type": "text", "text": FinalPrompt}}})
-	return marshal(map[string]interface{}{"model": Model, "max_tokens": 256, "stream": stream, "system": SystemPrompt, "messages": messages, "tools": []interface{}{map[string]interface{}{"name": "Read", "description": "Read a file", "input_schema": schema()}}})
+	return marshal(map[string]interface{}{"model": model, "max_tokens": 256, "stream": stream, "system": SystemPrompt, "messages": messages, "tools": []interface{}{map[string]interface{}{"name": "Read", "description": "Read a file", "input_schema": schema("file_path")}}})
 }
 
 func StructuredResponsesOutput(index int) []interface{} {
@@ -271,7 +305,7 @@ func responsesRequest(s Scenario, stream, structuredOutputs bool) json.RawMessag
 		)
 	}
 	input = append(input, map[string]interface{}{"type": "message", "role": "user", "content": []interface{}{map[string]interface{}{"type": "input_text", "text": FinalPrompt}}})
-	return marshal(map[string]interface{}{"model": Model, "stream": stream, "instructions": SystemPrompt, "input": input, "tools": []interface{}{map[string]interface{}{"type": "function", "name": "Read", "description": "Read a file", "parameters": schema()}}})
+	return marshal(map[string]interface{}{"model": Model, "stream": stream, "instructions": SystemPrompt, "input": input, "tools": []interface{}{map[string]interface{}{"type": "function", "name": "Read", "description": "Read a file", "parameters": schema("file_path")}}})
 }
 
 func DroidCustomToolResponsesRequest(stream bool) json.RawMessage {
@@ -367,11 +401,11 @@ func StreamEvents(s Scenario) []cif.CIFStreamEvent {
 	return append(events, cif.CIFStreamEnd{Type: "stream_end", StopReason: Response(s).StopReason, Usage: &cif.CIFUsage{InputTokens: 21, OutputTokens: 13}})
 }
 
-func schema() map[string]interface{} {
-	return map[string]interface{}{"type": "object", "properties": map[string]interface{}{"file_path": map[string]interface{}{"type": "string"}}}
+func schema(pathField string) map[string]interface{} {
+	return map[string]interface{}{"type": "object", "properties": map[string]interface{}{pathField: map[string]interface{}{"type": "string"}}}
 }
-func chatTools() []interface{} {
-	return []interface{}{map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "Read", "description": "Read a file", "parameters": schema()}}}
+func chatTools(name, pathField string) []interface{} {
+	return []interface{}{map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": name, "description": "Read a file", "parameters": schema(pathField)}}}
 }
 func marshal(value interface{}) json.RawMessage { data, _ := json.Marshal(value); return data }
 func boolPointer(value bool) *bool {

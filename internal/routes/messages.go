@@ -377,11 +377,7 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 
 	acc, cacheState := newResponseCacheStreamAccumulator(c)
 
-	// streamTerminated records whether a well-formed terminal event sequence
-	// (message_delta + message_stop, or an error event) was written. If the
-	// upstream channel closes or the context is cancelled before that, we
-	// synthesise the terminal events so the client does not see a truncated
-	// stream ("Connection closed mid-response").
+	// Only synthesize a stop for legacy adapters that close without an outcome.
 	streamTerminated := false
 
 	c.Stream(func(w io.Writer) bool {
@@ -390,7 +386,7 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 			return false
 		case event, ok := <-eventCh:
 			if !ok {
-				if !streamTerminated {
+				if !streamTerminated && ctx.Err() == nil {
 					if finalEvents := serialization.FinalizeAnthropicStream(state, cif.StopReasonEndTurn); len(finalEvents) > 0 {
 						log.Warn().
 							Str("request_id", requestID).
@@ -471,23 +467,6 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 			}
 
 			if errEvt, isErr := event.(cif.CIFStreamError); isErr {
-				// The error event has already been written to the wire above.
-				// Follow it with a well-formed terminal sequence so clients that
-				// ignore mid-stream error events still see a complete message
-				// rather than a truncated one.
-				if finalEvents := serialization.FinalizeAnthropicStream(state, cif.StopReasonEndTurn); len(finalEvents) > 0 {
-					for _, evt := range finalEvents {
-						eventType, _ := evt["type"].(string)
-						formatted, ferr := serialization.FormatAnthropicSSEData(eventType, evt)
-						if ferr != nil {
-							break
-						}
-						fmt.Fprint(w, formatted)
-					}
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
 				streamTerminated = true
 				log.Warn().
 					Str("request_id", requestID).
@@ -496,7 +475,6 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 					Str("model_used", modelUsed).
 					Str("provider", providerID).
 					Str("error_type", errEvt.Error.Type).
-					Str("error_message", errEvt.Error.Message).
 					Bool("stream", true).
 					Int64("latency_ms", time.Since(startTime).Milliseconds()).
 					Msg("Anthropic stream ended with error")

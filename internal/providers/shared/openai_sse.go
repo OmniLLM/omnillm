@@ -2,222 +2,259 @@ package shared
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
-	"omnillm/internal/cif"
 	"strings"
 
-	"github.com/rs/zerolog/log"
+	"omnillm/internal/cif"
+
+	"github.com/rs/zerolog"
 )
 
-// ParseOpenAISSE parses an OpenAI-compatible SSE stream into CIF events.
-// ctx is the request context; when it is cancelled (e.g. client disconnect)
-// the response body is closed which causes the scanner to exit, so the
-// goroutine terminates rather than blocking forever on a send.
-//
-// Qwen3/Alibaba quirks handled here:
-//   - finish_reason may be "stop" even when tool calls were made; the stop
-//     reason is overridden to StopReasonToolUse when any tool call deltas
-//     were observed during the stream.
-//   - reasoning_content in delta chunks (Qwen3 thinking) is forwarded as
-//     ThinkingDelta events so the thinking is not silently dropped.
-func ParseOpenAISSE(ctx context.Context, body io.ReadCloser, eventCh chan cif.CIFStreamEvent) {
-	defer body.Close()
-	defer close(eventCh)
-	// When the request context is cancelled (client disconnect), close the body
-	// so the scanner's Read call unblocks and the goroutine exits cleanly.
-	stop := context.AfterFunc(ctx, func() { body.Close() })
-	defer stop()
+type OpenAIPromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
 
+type OpenAIUsage struct {
+	PromptTokens        int                        `json:"prompt_tokens"`
+	CompletionTokens    int                        `json:"completion_tokens"`
+	TotalTokens         int                        `json:"total_tokens"`
+	PromptTokensDetails *OpenAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+func (u *OpenAIUsage) ToCIF() *cif.CIFUsage {
+	if u == nil {
+		return nil
+	}
+	var cached *int
+	if u.PromptTokensDetails != nil {
+		cached = &u.PromptTokensDetails.CachedTokens
+	}
+	return cif.UsageFromTotal(u.PromptTokens, u.CompletionTokens, cached)
+}
+
+type OpenAIStreamChunk struct {
+	ID      string               `json:"id"`
+	Model   string               `json:"model"`
+	Choices []OpenAIStreamChoice `json:"choices"`
+	Usage   *OpenAIUsage         `json:"usage,omitempty"`
+	Error   *json.RawMessage     `json:"error,omitempty"`
+}
+
+type OpenAIStreamChoice struct {
+	Index        int                `json:"index"`
+	Delta        OpenAIMessageDelta `json:"delta"`
+	FinishReason string             `json:"finish_reason"`
+}
+
+type OpenAIMessageDelta struct {
+	Role               string                `json:"role,omitempty"`
+	Content            string                `json:"content,omitempty"`
+	ReasoningContent   string                `json:"reasoning_content,omitempty"`
+	ReasoningSignature string                `json:"reasoning_signature,omitempty"`
+	ToolCalls          []OpenAIToolCallDelta `json:"tool_calls,omitempty"`
+}
+
+type OpenAIToolCallDelta struct {
+	Index    int                     `json:"index"`
+	ID       string                  `json:"id,omitempty"`
+	CallID   string                  `json:"call_id,omitempty"`
+	Type     string                  `json:"type,omitempty"`
+	Function OpenAIFunctionCallDelta `json:"function"`
+}
+
+type OpenAIFunctionCallDelta struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+type openAIToolBlock struct {
+	id    string
+	index int
+}
+
+type openAIStream struct {
+	send         func(cif.CIFStreamEvent) bool
+	toolName     func(string) string
+	tools        map[int]openAIToolBlock
+	lastBlock    int
+	textBlock    int
+	thinking     bool
+	started      bool
+	finishReason string
+	usage        *OpenAIUsage
+}
+
+// ParseOpenAISSE parses a Chat Completions stream and closes both body and eventCh.
+func ParseOpenAISSE(ctx context.Context, body io.ReadCloser, eventCh chan cif.CIFStreamEvent) {
+	ParseOpenAISSEWithToolNames(ctx, body, eventCh, nil)
+}
+
+// ParseOpenAISSEWithToolNames restores provider aliases when announcing tools.
+func ParseOpenAISSEWithToolNames(ctx context.Context, body io.ReadCloser, eventCh chan cif.CIFStreamEvent, toolName func(string) string) {
+	defer close(eventCh)
+	stop := context.AfterFunc(ctx, func() { body.Close() })
+	defer func() {
+		if stop() {
+			body.Close()
+		}
+	}()
+
+	stream := openAIStream{
+		toolName: toolName,
+		tools:    make(map[int]openAIToolBlock),
+		send: func(event cif.CIFStreamEvent) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			select {
+			case eventCh <- event:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		},
+	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 4*1024), 1024*1024)
-
-	var streamStartSent bool
-	var contentBlockIndex int
-	// providerToolIndexToContentIndex maps provider-side tool_call.index values to
-	// the local CIF content block index allocated for that tool call. DashScope /
-	// Qwen streams later argument deltas keyed only by provider index, so we must
-	// preserve this mapping across chunks.
-	providerToolIndexToContentIndex := map[int]int{}
-	// toolCallsSeen tracks tool call blocks by their provider-side index so we
-	// can correctly handle multi-tool streams and override the stop reason.
-	toolCallsSeen := map[int]bool{}
-	// thinkingBlockOpen tracks whether a thinking content block is currently
-	// open (Qwen3 sends reasoning_content across many delta chunks).
-	var thinkingBlockOpen bool
-	const thinkingBlockIndex = -1 // sentinel: placed before text/tool blocks
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+	for ctx.Err() == nil && scanner.Scan() {
+		data, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
 			continue
 		}
-
-		data := strings.TrimPrefix(line, "data: ")
+		data = strings.TrimSpace(data)
+		if data == "" {
+			continue
+		}
 		if data == "[DONE]" {
-			// No finish_reason was emitted before [DONE] — synthesise a stop
-			// event using whatever we observed in the stream.
-			stopReason := cif.StopReasonEndTurn
-			if len(toolCallsSeen) > 0 {
-				stopReason = cif.StopReasonToolUse
-			}
-			eventCh <- cif.CIFStreamEnd{Type: "stream_end", StopReason: stopReason}
+			stream.end()
 			return
 		}
-
-		var chunk map[string]interface{}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse OpenAI SSE chunk")
-			continue
-		}
-
-		if !streamStartSent {
-			id, _ := chunk["id"].(string)
-			model, _ := chunk["model"].(string)
-			eventCh <- cif.CIFStreamStart{Type: "stream_start", ID: id, Model: model}
-			streamStartSent = true
-		}
-
-		choices, ok := chunk["choices"].([]interface{})
-		if !ok || len(choices) == 0 {
-			continue
-		}
-		choice, ok := choices[0].(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		if finishReason, ok := choice["finish_reason"].(string); ok && finishReason != "" {
-			var usage *cif.CIFUsage
-			if usageMap, ok := chunk["usage"].(map[string]interface{}); ok {
-				promptTokens, _ := usageMap["prompt_tokens"].(float64)
-				completionTokens, _ := usageMap["completion_tokens"].(float64)
-				usage = &cif.CIFUsage{
-					InputTokens:  int(promptTokens),
-					OutputTokens: int(completionTokens),
-				}
+		var chunk OpenAIStreamChunk
+		err := json.Unmarshal([]byte(data), &chunk)
+		if chunk.Error != nil {
+			var info cif.ErrorInfo
+			if json.Unmarshal(*chunk.Error, &info) != nil {
+				info = cif.ErrorInfo{}
 			}
-			// Some providers (e.g. Qwen3) report finish_reason "stop" even
-			// when the response contains tool calls.  If we observed any tool
-			// call deltas during the stream, upgrade the stop reason so that
-			// the caller knows it must execute the tools.
-			stopReason := OpenAIStopReason(finishReason)
-			if stopReason != cif.StopReasonToolUse && len(toolCallsSeen) > 0 {
-				stopReason = cif.StopReasonToolUse
-			}
-			eventCh <- cif.CIFStreamEnd{
-				Type:       "stream_end",
-				StopReason: stopReason,
-				Usage:      usage,
-			}
+			stream.fail(info.Type, info.Message)
 			return
 		}
-
-		delta, ok := choice["delta"].(map[string]interface{})
-		if !ok {
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Msg("Failed to parse OpenAI SSE chunk")
 			continue
 		}
-
-		// Handle Qwen3 reasoning_content (thinking) deltas.
-		if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" {
-			var signature *string
-			if rawSig, ok := delta["reasoning_signature"].(string); ok {
-				signature = nonEmptyStringPtr(rawSig)
-			}
-			if !thinkingBlockOpen {
-				eventCh <- cif.CIFContentDelta{
-					Type:         "content_delta",
-					Index:        thinkingBlockIndex,
-					ContentBlock: cif.CIFThinkingPart{Type: "thinking", Thinking: "", Signature: signature},
-					Delta:        cif.ThinkingDelta{Type: "thinking_delta", Thinking: reasoning},
-				}
-				thinkingBlockOpen = true
-			} else {
-				eventCh <- cif.CIFContentDelta{
-					Type:  "content_delta",
-					Index: thinkingBlockIndex,
-					Delta: cif.ThinkingDelta{Type: "thinking_delta", Thinking: reasoning},
-				}
-			}
-		}
-
-		if content, ok := delta["content"].(string); ok && content != "" {
-			eventCh <- cif.CIFContentDelta{
-				Type:         "content_delta",
-				Index:        contentBlockIndex,
-				ContentBlock: cif.CIFTextPart{Type: "text", Text: ""},
-				Delta:        cif.TextDelta{Type: "text_delta", Text: content},
-			}
-		}
-
-		if toolCalls, ok := delta["tool_calls"].([]interface{}); ok {
-			for _, tc := range toolCalls {
-				tcMap, ok := tc.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				// Determine the provider-side index for this tool call chunk.
-				providerIdx := 0
-				if idxRaw, ok := tcMap["index"].(float64); ok {
-					providerIdx = int(idxRaw)
-				}
-
-				if id, ok := tcMap["id"].(string); ok && id != "" {
-					// New tool call: allocate a new content block index for it and
-					// remember the mapping from provider index -> local block index.
-					contentBlockIndex++
-					providerToolIndexToContentIndex[providerIdx] = contentBlockIndex
-					toolCallsSeen[providerIdx] = true
-					funcMap, _ := tcMap["function"].(map[string]interface{})
-					name, _ := funcMap["name"].(string)
-					eventCh <- cif.CIFContentDelta{
-						Type:  "content_delta",
-						Index: contentBlockIndex,
-						ContentBlock: cif.CIFToolCallPart{
-							Type:          "tool_call",
-							ToolCallID:    id,
-							ToolName:      name,
-							ToolArguments: map[string]interface{}{},
-						},
-						Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: ""},
-					}
-					// Some providers (e.g. GLM) send the complete arguments in the
-					// same chunk as the tool call id rather than in a separate delta.
-					// Emit an additional arguments delta so the arguments are not lost.
-					if funcMap != nil {
-						if args, ok := funcMap["arguments"].(string); ok && args != "" {
-							eventCh <- cif.CIFContentDelta{
-								Type:  "content_delta",
-								Index: contentBlockIndex,
-								Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: args},
-							}
-						}
-					}
-				} else if funcMap, ok := tcMap["function"].(map[string]interface{}); ok {
-					// Continuation chunk: route arguments to the original content block
-					// for this provider-side tool_call.index.
-					blockIndex, exists := providerToolIndexToContentIndex[providerIdx]
-					if !exists {
-						continue
-					}
-					if args, ok := funcMap["arguments"].(string); ok && args != "" {
-						eventCh <- cif.CIFContentDelta{
-							Type:  "content_delta",
-							Index: blockIndex,
-							Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: args},
-						}
-					}
-				}
-			}
+		if !stream.consume(chunk) {
+			return
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err := scanner.Err(); err != nil {
+		if !IsBenignStreamEndError(ctx, err) {
+			zerolog.Ctx(ctx).Error().Err(err).Msg("Chat Completions SSE scanner error")
+		}
+		stream.fail("stream_error", "Failed to read upstream Chat Completions stream")
+	} else if stream.finishReason == "" {
+		stream.fail("stream_error", "Upstream Chat Completions stream ended before completion")
+	} else {
+		stream.end()
+	}
+}
 
-	if err := scanner.Err(); err != nil && !IsBenignStreamEndError(ctx, err) {
-		log.Error().Err(err).Str("provider", "openai-compat").Msg("SSE scanner error")
-		eventCh <- cif.CIFStreamError{
-			Type:  "stream_error",
-			Error: cif.ErrorInfo{Type: "stream_error", Message: err.Error()},
+func (s *openAIStream) fail(kind, message string) {
+	s.send(cif.CIFStreamError{Type: "stream_error", Error: cif.ErrorInfo{
+		Type: cmp.Or(kind, "stream_error"), Message: cmp.Or(message, "Upstream Chat Completions stream failed"),
+	}})
+}
+
+func (s *openAIStream) end() {
+	reason := OpenAIStopReason(s.finishReason)
+	if len(s.tools) > 0 {
+		reason = cif.StopReasonToolUse
+	}
+	s.send(cif.CIFStreamEnd{Type: "stream_end", StopReason: reason, Usage: s.usage.ToCIF()})
+}
+
+func (s *openAIStream) consume(chunk OpenAIStreamChunk) bool {
+	if !s.started {
+		if !s.send(cif.CIFStreamStart{Type: "stream_start", ID: chunk.ID, Model: chunk.Model}) {
+			return false
+		}
+		s.started = true
+	}
+	if chunk.Usage != nil {
+		s.usage = chunk.Usage
+	}
+	if len(chunk.Choices) == 0 {
+		return true
+	}
+	choice := chunk.Choices[0]
+	delta := choice.Delta
+	if delta.ReasoningContent != "" {
+		thinking := cif.CIFContentDelta{
+			Type: "content_delta", Index: -1,
+			Delta: cif.ThinkingDelta{Type: "thinking_delta", Thinking: delta.ReasoningContent},
+		}
+		if !s.thinking || delta.ReasoningSignature != "" {
+			thinking.ContentBlock = cif.CIFThinkingPart{Type: "thinking", Signature: nonEmptyStringPtr(delta.ReasoningSignature)}
+			s.thinking = true
+		}
+		if !s.send(thinking) {
+			return false
 		}
 	}
+	if delta.Content != "" {
+		if s.textBlock != s.lastBlock {
+			s.lastBlock++
+			s.textBlock = s.lastBlock
+		}
+		if !s.send(cif.CIFContentDelta{
+			Type: "content_delta", Index: s.textBlock, ContentBlock: cif.CIFTextPart{Type: "text"},
+			Delta: cif.TextDelta{Type: "text_delta", Text: delta.Content},
+		}) {
+			return false
+		}
+	}
+	for _, call := range delta.ToolCalls {
+		if !s.tool(call) {
+			return false
+		}
+	}
+	// A finish reason can share the final delta and precede usage or an error.
+	if choice.FinishReason != "" {
+		s.finishReason = choice.FinishReason
+	}
+	return true
+}
+
+func (s *openAIStream) tool(call OpenAIToolCallDelta) bool {
+	block, exists := s.tools[call.Index]
+	id := cmp.Or(call.ID, call.CallID)
+	if id != "" && id != block.id {
+		s.lastBlock++
+		block = openAIToolBlock{id, s.lastBlock}
+		s.tools[call.Index] = block
+		name := call.Function.Name
+		if s.toolName != nil {
+			name = s.toolName(name)
+		}
+		if !s.send(cif.CIFContentDelta{
+			Type: "content_delta", Index: block.index,
+			ContentBlock: cif.CIFToolCallPart{Type: "tool_call", ToolCallID: id, ToolName: name, ToolArguments: map[string]any{}},
+			Delta:        cif.ToolArgumentsDelta{Type: "tool_arguments_delta"},
+		}) {
+			return false
+		}
+	} else if !exists {
+		return true
+	}
+	// Arguments may arrive with the ID or later, keyed only by provider index.
+	return call.Function.Arguments == "" || s.send(cif.CIFContentDelta{
+		Type: "content_delta", Index: block.index,
+		Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: call.Function.Arguments},
+	})
 }

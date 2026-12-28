@@ -46,10 +46,10 @@ type copilotRequest struct {
 	body   []byte
 }
 
-func registerCopilotScript(t *testing.T, endpoints []string, wantPath string, status int, replies []string) (string, <-chan copilotRequest) {
+func registerCopilotScript(t *testing.T, model string, endpoints []string, wantPath string, status int, replies []string) (string, <-chan copilotRequest) {
 	t.Helper()
 	catalog := fmt.Sprintf(`{"data":[{"id":%q,"supported_endpoints":%s,"capabilities":{"supports":{"tool_calls":true},"limits":{"max_output_tokens":4096}}}]}`,
-		testcompat.Model, mustMarshalJSON(t, endpoints))
+		model, mustMarshalJSON(t, endpoints))
 	requests := make(chan copilotRequest, len(replies))
 	var generations atomic.Int32
 	var discovered atomic.Bool
@@ -102,6 +102,64 @@ func registerCopilotScript(t *testing.T, endpoints []string, wantPath string, st
 	return id, requests
 }
 
+func TestChatStreamTerminalOutcomes(t *testing.T) {
+	const partial = `data: {"id":"chat_1","model":"compatibility-model","choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	const failure = `data: {"error":{"message":"generation failed","type":"server_error"}}` + "\n\ndata: [DONE]\n\n"
+	const final = `data: {"id":"chat_2","model":"compatibility-model","choices":[{"delta":{"content":"complete-answer"},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name, path, body, failureEvent, successEvent string
+	}{
+		{"chat", "/v1/chat/completions", `{"model":%q,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, `"error":`, "data: [DONE]"},
+		{"messages", "/v1/messages", `{"model":%q,"max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, "event: error", "event: message_stop"},
+		{"responses", "/v1/responses", `{"model":%q,"stream":true,"input":"hi"}`, "event: response.failed", "event: response.completed"},
+		{"gemini", "/v1beta/models/%s:streamGenerateContent?alt=sse", geminiPrompt, `"error":`, `"finishReason":"STOP"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, requests := registerCopilotScript(t, testcompat.Model, []string{copilotChat}, copilotChat, http.StatusOK, []string{partial + failure, partial, final})
+			srv, cache := newResponseCacheTestServer(t)
+			model := id + "/" + testcompat.Model
+			path, body := tc.path, tc.body
+			if tc.name == "gemini" {
+				path = fmt.Sprintf(path, model)
+			} else {
+				body = fmt.Sprintf(body, model)
+			}
+			for i, outcome := range []string{"provider error", "premature EOF", "clean EOF after finish"} {
+				resp := postJSON(t, srv.URL+path, body, nil)
+				wire := readBody(t, resp)
+				if resp.StatusCode != http.StatusOK || len(requests) != i+1 || resp.Header.Get(responsecache.BypassHeader) != "miss" {
+					t.Fatalf("%s: status=%d, upstream requests=%d, cache=%q: %s", outcome, resp.StatusCode, len(requests), resp.Header.Get(responsecache.BypassHeader), wire)
+				}
+				if i == 2 {
+					if strings.Count(wire, tc.successEvent) != 1 || strings.Contains(wire, tc.failureEvent) || !strings.Contains(wire, "complete-answer") {
+						t.Fatalf("%s: missing final content or incorrect terminal event: %s", outcome, wire)
+					}
+					continue
+				}
+				if strings.Count(wire, "partial") != 1 || strings.Count(wire, tc.failureEvent) != 1 || strings.Contains(wire, tc.successEvent) {
+					t.Fatalf("%s: incorrect partial output or terminal event: %s", outcome, wire)
+				}
+				if tc.name == "responses" {
+					events := parseSSEBody(t, wire)
+					last := events[len(events)-1]
+					failed, _ := last.Data["response"].(map[string]any)
+					if last.Event != "response.failed" || failed["status"] != "failed" || failed["id"] != "chat_1" || failed["model"] != testcompat.Model || failed["error"] == nil || strings.Contains(wire, "event: response.output_item.done") {
+						t.Fatalf("incorrect failed response: %s", wire)
+					}
+				}
+				if stats, _ := cache.Stats(t.Context()); stats.Entries != 0 {
+					t.Fatalf("%s: cached a partial response", outcome)
+				}
+			}
+			resp := postJSON(t, srv.URL+path, body, nil)
+			wire := readBody(t, resp)
+			if resp.Header.Get(responsecache.BypassHeader) != "hit" || !strings.Contains(wire, "complete-answer") {
+				t.Fatalf("only the completed stream should replay: %s", wire)
+			}
+		})
+	}
+}
+
 func TestCopilotNegotiationToolLoops(t *testing.T) {
 	scenario := testcompat.AgenticScenario()
 	scenario.Prelude = "" // one call and one result item per Responses turn
@@ -109,7 +167,7 @@ func TestCopilotNegotiationToolLoops(t *testing.T) {
 		scenario.Exchanges[i].Result = mustMarshalJSON(t, testcompat.StructuredResponsesOutput(i+1))
 	}
 	fixtures := append(testcompat.ClientCacheFixtures(), testcompat.ClientCacheFixture{
-		Name: "structured-function-results", Endpoint: "/v1/responses",
+		Name: "structured-function-results", Model: testcompat.Model, Endpoint: "/v1/responses",
 		Request: testcompat.StructuredResponsesRequest(scenario, false), Exchanges: scenario.Exchanges,
 	})
 	for _, fixture := range fixtures {
@@ -144,10 +202,10 @@ func runCopilotToolLoop(t *testing.T, fixture testcompat.ClientCacheFixture, pat
 			exchanges[i].ID = "toolu_" + id
 			fixture.Request = bytes.ReplaceAll(fixture.Request, []byte(id), []byte(exchanges[i].ID))
 		}
-		replies = append(replies, copilotWireReply(t, path, stream, &exchanges[i]))
+		replies = append(replies, copilotWireReply(t, fixture.Model, path, stream, &exchanges[i]))
 	}
-	replies = append(replies, copilotWireReply(t, path, stream, nil))
-	id, requests := registerCopilotScript(t, endpoints, path, http.StatusOK, replies)
+	replies = append(replies, copilotWireReply(t, fixture.Model, path, stream, nil))
+	id, requests := registerCopilotScript(t, fixture.Model, endpoints, path, http.StatusOK, replies)
 	srv := newTestServer(t)
 	defer srv.Close()
 	for turn := range replies {
@@ -156,7 +214,7 @@ func runCopilotToolLoop(t *testing.T, fixture testcompat.ClientCacheFixture, pat
 		if err := json.Unmarshal([]byte(prefix), &payload); err != nil {
 			t.Fatal(err)
 		}
-		payload["model"], payload["stream"] = id+"/"+testcompat.Model, stream
+		payload["model"], payload["stream"] = id+"/"+fixture.Model, stream
 		switch fixture.Endpoint {
 		case "/v1/responses":
 			payload["instructions"], payload["max_output_tokens"] = testcompat.SystemPrompt, 256
@@ -180,7 +238,7 @@ func runCopilotToolLoop(t *testing.T, fixture testcompat.ClientCacheFixture, pat
 }
 
 // Keep the fake independent of both the Copilot codecs and gateway serializers.
-func copilotWireReply(t *testing.T, path string, stream bool, call *testcompat.ToolExchange) string {
+func copilotWireReply(t *testing.T, model, path string, stream bool, call *testcompat.ToolExchange) string {
 	t.Helper()
 	const usage = `{"input_tokens":21,"output_tokens":13}`
 	text := testcompat.FinalAnswer
@@ -199,7 +257,7 @@ func copilotWireReply(t *testing.T, path string, stream bool, call *testcompat.T
 			block = strings.Replace(start, "{}", args, 1)
 			delta = fmt.Sprintf(`{"type":"input_json_delta","partial_json":%q}`, args)
 		}
-		message := fmt.Sprintf(`"id":"msg_1","type":"message","role":"assistant","model":%q`, testcompat.Model)
+		message := fmt.Sprintf(`"id":"msg_1","type":"message","role":"assistant","model":%q`, model)
 		if !stream {
 			return fmt.Sprintf(`{%s,"content":[%s],"stop_reason":%q,"usage":%s}`, message, block, stop, usage)
 		}
@@ -222,7 +280,7 @@ func copilotWireReply(t *testing.T, path string, stream bool, call *testcompat.T
 			item[field] = delta
 		}
 		done := mustMarshalJSON(t, item)
-		base := fmt.Sprintf(`"id":"resp_1","model":%q`, testcompat.Model)
+		base := fmt.Sprintf(`"id":"resp_1","model":%q`, model)
 		response := fmt.Sprintf(`{%s,"status":"completed","output":[%s],"usage":%s}`, base, done, usage)
 		if !stream {
 			return response
@@ -234,7 +292,7 @@ func copilotWireReply(t *testing.T, path string, stream bool, call *testcompat.T
 			event("response.output_item.done", `"output_index":0,"item":`+done) +
 			event("response.completed", `"response":`+response)
 	default:
-		base := fmt.Sprintf(`"id":"chat_1","model":%q`, testcompat.Model)
+		base := fmt.Sprintf(`"id":"chat_1","model":%q`, model)
 		message, stop := fmt.Sprintf(`{"role":"assistant","content":%q}`, text), "stop"
 		if call != nil {
 			stop = "tool_calls"
@@ -411,10 +469,18 @@ func assertCopilotWireRequest(t *testing.T, r copilotRequest, path string, fixtu
 		t.Fatal("Messages headers leaked into another protocol")
 	}
 	req, err := parse(r.body)
-	if err != nil || req.Model != testcompat.Model || req.Stream != stream || req.MaxTokens == nil || *req.MaxTokens != 256 ||
+	if err != nil || req.Model != fixture.Model || req.Stream != stream || req.MaxTokens == nil || *req.MaxTokens != 256 ||
 		cif.PlainSystemText(req.System) != testcompat.SystemPrompt || len(req.Tools) != 1 || req.Tools[0].Name != fixture.Exchanges[0].Name ||
 		req.Tools[0].ToolKind != fixture.Exchanges[0].ToolKind {
 		t.Fatalf("invalid %s generation: %v: %s", path, err, r.body)
+	}
+	if fixture.Endpoint == "/v1/chat/completions" {
+		properties, _ := req.Tools[0].ParametersSchema["properties"].(map[string]any)
+		for key := range fixture.Exchanges[0].Arguments {
+			if _, ok := properties[key]; !ok {
+				t.Fatalf("%s lost tool parameter %q on %s", fixture.Name, key, path)
+			}
+		}
 	}
 	if fixture.Name == "structured-function-results" && path == copilotMessages {
 		history = slices.Clone(history)
@@ -452,8 +518,8 @@ func TestCopilotNegotiationNativeMessages(t *testing.T) {
 }`
 	for _, path := range []string{copilotMessages, copilotResponses, copilotChat} {
 		t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
-			reply := copilotWireReply(t, path, false, nil)
-			id, requests := registerCopilotScript(t, []string{path}, path, http.StatusOK, []string{reply, reply, reply})
+			reply := copilotWireReply(t, testcompat.Model, path, false, nil)
+			id, requests := registerCopilotScript(t, testcompat.Model, []string{path}, path, http.StatusOK, []string{reply, reply, reply})
 			if path == copilotMessages {
 				enableResponseCacheForTest(t)
 				cache := &copilotCacheProbe{memoryResponseCacheStore: newMemoryResponseCacheStore()}
@@ -525,7 +591,7 @@ func TestCopilotNegotiationNativeMessages(t *testing.T) {
 func TestCopilotNegotiationRejectedStreamIsNotReplayed(t *testing.T) {
 	paths := []string{copilotChat, copilotResponses, copilotMessages}
 	replies := []string{`{"error":{"code":"unsupported_api_for_model","message":"protocol rejected"}}`}
-	id, requests := registerCopilotScript(t, paths, copilotMessages, http.StatusBadRequest, replies)
+	id, requests := registerCopilotScript(t, testcompat.Model, paths, copilotMessages, http.StatusBadRequest, replies)
 	srv := newTestServer(t)
 	defer srv.Close()
 

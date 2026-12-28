@@ -6,6 +6,8 @@ import (
 	"omnillm/internal/cif"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 // sseBody wraps a string as an io.ReadCloser for use in ParseOpenAISSE tests.
@@ -23,6 +25,100 @@ func collectSSE(body io.ReadCloser) []cif.CIFStreamEvent {
 		events = append(events, evt)
 	}
 	return events
+}
+
+func TestParseOpenAISSEFinalToolDeltasAndUsage(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"call_a","function":{"name":"first","arguments":"{\"n\":"}}]}}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"done","reasoning_signature":"sig","tool_calls":[{"index":3,"function":{"arguments":"1}"}},{"index":4,"call_id":"call_b","function":{"name":"second","arguments":"{\"n\":2}"}}]},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":5}}}
+
+data: {"choices":[],"error":null}
+
+data: [DONE]
+`
+	ch := make(chan cif.CIFStreamEvent)
+	go ParseOpenAISSE(t.Context(), sseBody(stream), ch)
+	resp, err := CollectStream(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Content) != 3 || resp.StopReason != cif.StopReasonToolUse {
+		t.Fatalf("lost final content: %#v", resp)
+	}
+	thinking, ok := resp.Content[0].(cif.CIFThinkingPart)
+	if !ok || thinking.Thinking != "done" || thinking.Signature == nil || *thinking.Signature != "sig" {
+		t.Fatalf("reasoning = %#v", resp.Content[0])
+	}
+	for i, name := range []string{"first", "second"} {
+		call, ok := resp.Content[i+1].(cif.CIFToolCallPart)
+		if !ok || call.ToolName != name || call.ToolCallID != []string{"call_a", "call_b"}[i] || call.ToolArguments["n"] != float64(i+1) {
+			t.Fatalf("call %d = %#v", i, resp.Content[i+1])
+		}
+	}
+	if u := resp.Usage; u == nil || u.InputTokens != 7 || u.OutputTokens != 3 || u.CacheReadInputTokens == nil || *u.CacheReadInputTokens != 5 || u.UncachedInputTokens == nil || *u.UncachedInputTokens != 2 {
+		t.Fatalf("trailing usage = %#v", resp.Usage)
+	}
+}
+
+func TestParseOpenAISSEReadFailureAfterFinish(t *testing.T) {
+	data := strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}]}` + "\n\n")
+	events := collectSSE(io.NopCloser(io.MultiReader(data, iotest.ErrReader(io.ErrUnexpectedEOF))))
+	if len(events) != 3 || events[2].GetEventType() != "stream_error" {
+		t.Fatalf("read failure must override pending success: %#v", events)
+	}
+}
+
+func TestParseOpenAISSECancellationUnblocksSend(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ch := make(chan cif.CIFStreamEvent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ParseOpenAISSE(ctx, sseBody(`data: {"choices":[{"delta":{"content":"partial"}}]}`), ch)
+	}()
+	<-ch // stop consuming after the start event
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		for range ch {
+		}
+		t.Fatal("parser blocked sending to a cancelled consumer")
+	}
+}
+
+func TestParseOpenAISSECancellationWhileAwaitingUsage(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, w := io.Pipe()
+	defer w.Close()
+	ch := make(chan cif.CIFStreamEvent)
+	go ParseOpenAISSE(ctx, r, ch)
+	if _, err := io.WriteString(w, `data: {"choices":[{"delta":{"content":"last"},"finish_reason":"stop"}]}`+"\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"stream_start", "content_delta"} {
+		select {
+		case event, ok := <-ch:
+			if !ok || event.GetEventType() != want {
+				t.Fatalf("expected %s before waiting for usage, got %#v", want, event)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("blocked before emitting %s", want)
+		}
+	}
+	cancel()
+	select {
+	case event, ok := <-ch:
+		if ok {
+			t.Fatalf("cancellation fabricated a provider outcome: %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not release the pending body read")
+	}
 }
 
 // ─── stop reason override ────────────────────────────────────────────────────
