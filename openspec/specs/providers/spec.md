@@ -702,3 +702,14 @@ For an active caller, a Chat Completions adapter SHALL distinguish successful te
 #### Scenario: Read failure or cancellation
 - **WHEN** the body read fails rather than reaching clean EOF
 - **THEN** a genuine upstream failure is reported as an error, while caller cancellation terminates promptly without reporting a provider failure
+
+### Requirement: Copilot thinking history replay
+Native Copilot Messages forwarding SHALL omit empty unsigned assistant thinking placeholders when other content remains and preserve signed thinking, text, tool data and block order.
+
+#### Scenario: Claude Code continues a tool turn
+- **WHEN** an assistant thinking placeholder with empty thinking and signature precedes tool use and the user supplies its result
+- **THEN** Copilot receives the original call and result without the placeholder
+
+#### Scenario: Protected content
+- **WHEN** the history has a signed thinking block or a thinking-shaped object inside tool arguments
+- **THEN** those values survive forwarding unchanged

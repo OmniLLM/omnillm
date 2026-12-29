@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"omnillm/internal/cif"
@@ -37,7 +38,7 @@ func (a *CopilotAdapter) messagesBody(request *cif.CanonicalRequest, stream bool
 	}
 	raw := a.native.body
 	adjust := a.native.model != req.Model || request.Stream != stream || req.MaxTokens == nil
-	if !adjust && !bytes.Contains(raw, []byte("cache_control")) && !bytes.Contains(raw, []byte(`\u`)) {
+	if !adjust && !bytes.Contains(raw, []byte("cache_control")) && !bytes.Contains(raw, []byte(`"thinking"`)) && !bytes.Contains(raw, []byte(`\u`)) {
 		return raw, nil
 	}
 	var payload map[string]any
@@ -56,11 +57,38 @@ func (a *CopilotAdapter) messagesBody(request *cif.CanonicalRequest, stream bool
 		}
 		payload["max_tokens"] = a.profile.outputLimit
 	}
-	// Cache hints apply to blocks, not to user-supplied tool inputs or schemas.
-	if !stripMessagesCacheControls(payload) && !adjust {
+	removedHints := stripMessagesCacheControls(payload)
+	if !stripEmptyThinkingPlaceholders(payload) && !removedHints && !adjust {
 		return raw, nil
 	}
 	return json.Marshal(payload)
+}
+
+// Claude Code can replay an unsigned, empty thinking block before a tool call.
+// Only inspect assistant blocks, never objects embedded in tool arguments.
+func stripEmptyThinkingPlaceholders(payload map[string]any) bool {
+	messages, _ := payload["messages"].([]any)
+	changed := false
+	for _, item := range messages {
+		msg, _ := item.(map[string]any)
+		if msg["role"] != "assistant" {
+			continue
+		}
+		blocks, _ := msg["content"].([]any)
+		if len(blocks) < 2 {
+			continue
+		}
+		kept := slices.DeleteFunc(slices.Clone(blocks), func(value any) bool {
+			b, _ := value.(map[string]any)
+			return b["type"] == "thinking" && (b["thinking"] == nil || b["thinking"] == "") &&
+				(b["signature"] == nil || b["signature"] == "")
+		})
+		if len(kept) > 0 && len(kept) != len(blocks) {
+			msg["content"] = kept
+			changed = true
+		}
+	}
+	return changed
 }
 
 func stripMessagesCacheControls(obj map[string]any) bool {
@@ -115,7 +143,23 @@ func (a *CopilotAdapter) sendMessages(ctx context.Context, request *cif.Canonica
 		if err != nil {
 			return nil, err
 		}
-		return nil, &copilotAPIError{statusCode: resp.StatusCode, body: data}
+		apiErr := &copilotAPIError{statusCode: resp.StatusCode, body: data}
+		if a.native != nil && resp.StatusCode == http.StatusBadRequest {
+			var detail struct {
+				Error struct {
+					Type string `json:"type"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(data, &detail) == nil && detail.Error.Type == "invalid_request_error" {
+				return nil, &messagesValidationError{apiErr}
+			}
+		}
+		return nil, apiErr
 	}
 	return resp.Body, nil
 }
+
+type messagesValidationError struct{ *copilotAPIError }
+
+func (*messagesValidationError) InvalidRequest() bool              { return true }
+func (*messagesValidationError) NonStreamingFallbackAllowed() bool { return false }

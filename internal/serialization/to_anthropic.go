@@ -23,7 +23,7 @@ type AnthropicResponse struct {
 type AnthropicContentBlock struct {
 	Type      string                 `json:"type"`
 	Text      string                 `json:"text,omitempty"`
-	Thinking  string                 `json:"thinking,omitempty"`
+	Thinking  *string                `json:"thinking,omitempty"`
 	Signature *string                `json:"signature,omitempty"`
 	ID        string                 `json:"id,omitempty"`
 	Name      string                 `json:"name,omitempty"`
@@ -92,7 +92,7 @@ func SerializeToAnthropicWithSuppression(response *cif.CanonicalResponse, suppre
 			}
 			content = append(content, AnthropicContentBlock{
 				Type:      "thinking",
-				Thinking:  p.Thinking,
+				Thinking:  &p.Thinking,
 				Signature: p.Signature,
 			})
 		}
@@ -351,6 +351,15 @@ func ConvertCIFEventToAnthropicSSE(event cif.CIFStreamEvent, state *AnthropicStr
 					"type":         "input_json_delta",
 					"partial_json": d.PartialJSON,
 				},
+			})
+		}
+
+		// Copilot delivers the signature separately; cache replay attaches it
+		// to the thinking text. Emit it after the text in either case.
+		if part, ok := e.ContentBlock.(cif.CIFThinkingPart); ok && part.Signature != nil && *part.Signature != "" {
+			events = append(events, map[string]any{
+				"type": "content_block_delta", "index": target.AnthropicIdx,
+				"delta": map[string]any{"type": "signature_delta", "signature": *part.Signature},
 			})
 		}
 

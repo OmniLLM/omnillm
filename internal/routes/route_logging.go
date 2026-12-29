@@ -85,6 +85,13 @@ func writeProviderFailure(c *gin.Context, defaultType string, lastErr error) {
 			Str("upstream_model", c.GetString("last_attempt_upstream_model")).
 			Msg("Provider failure details")
 	}
+	var invalid interface{ InvalidRequest() bool }
+	if errors.As(lastErr, &invalid) && invalid.InvalidRequest() {
+		c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{
+			"type": "invalid_request_error", "message": "The provider rejected the Messages request. Check the message history and request parameters.",
+		}})
+		return
+	}
 	c.JSON(providerFailureStatus(lastErr), gin.H{
 		"error": gin.H{
 			"message": errMsg,

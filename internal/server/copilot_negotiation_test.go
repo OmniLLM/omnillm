@@ -588,6 +588,82 @@ func TestCopilotNegotiationNativeMessages(t *testing.T) {
 	}
 }
 
+func TestCopilotThinkingStream(t *testing.T) {
+	const thinking = `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"test-signature"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`
+	reply := copilotWireReply(t, testcompat.Model, copilotMessages, true, nil)
+	reply = strings.ReplaceAll(reply, `"index":0`, `"index":1`)
+	reply = strings.Replace(reply, "event: content_block_start", thinking+"event: content_block_start", 1)
+	id, _ := registerCopilotScript(t, testcompat.Model, []string{copilotMessages}, copilotMessages, http.StatusOK, []string{reply})
+	srv := newTestServer(t)
+	defer srv.Close()
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, id+"/"+testcompat.Model)
+	resp := postJSON(t, srv.URL+copilotMessages, body, map[string]string{"anthropic-beta": "interleaved-thinking-2025-05-14"})
+	result := readBody(t, resp)
+	if resp.StatusCode != 200 || strings.Count(result, "test-signature") != 1 || !strings.Contains(result, "signature_delta") || strings.Index(result, "test-signature") > strings.Index(result, "event: content_block_stop") || !strings.Contains(result, testcompat.FinalAnswer) {
+		t.Fatalf("invalid signed stream: %s", result)
+	}
+}
+
+func TestCopilotThinkingReplay(t *testing.T) {
+	const raw = `{"model":"compatibility-model","max_tokens":64,"messages":[
+	{"role":"user","content":"read"},
+	{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":""},{"type":"thinking","thinking":"","signature":"signed"},{"type":"tool_use","id":"t1","name":"read","input":{"type":"thinking","thinking":"","n":9007199254740993}}]},
+	{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`
+	reply := copilotWireReply(t, testcompat.Model, copilotMessages, false, nil)
+	id, requests := registerCopilotScript(t, testcompat.Model, []string{copilotMessages}, copilotMessages, http.StatusOK, []string{reply, reply})
+	srv := newTestServer(t)
+	defer srv.Close()
+	for _, model := range []string{testcompat.Model, id + "/" + testcompat.Model} {
+		resp := postJSON(t, srv.URL+copilotMessages, strings.Replace(raw, testcompat.Model, model, 1), nil)
+		result := readBody(t, resp)
+		if resp.StatusCode != 200 || len(requests) != 1 {
+			t.Fatalf("status %d: %s", resp.StatusCode, result)
+		}
+		got := <-requests
+		want := strings.Replace(raw, `{"type":"thinking","thinking":"","signature":""},`, "", 1)
+		var actual, expected any
+		for _, v := range []struct {
+			data []byte
+			dest *any
+		}{{got.body, &actual}, {[]byte(want), &expected}} {
+			d := json.NewDecoder(bytes.NewReader(v.data))
+			d.UseNumber()
+			if err := d.Decode(v.dest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !reflect.DeepEqual(actual, expected) {
+			t.Fatalf("unexpected forwarded body %s", got.body)
+		}
+	}
+}
+
+func TestCopilotMessagesValidationFailure(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprint(stream), func(t *testing.T) {
+			reply := `{"type":"error","error":{"type":"invalid_request_error","message":"private detail"}}`
+			id, requests := registerCopilotScript(t, testcompat.Model, []string{copilotMessages}, copilotMessages, 400, []string{reply})
+			srv := newTestServer(t)
+			defer srv.Close()
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":64,"stream":%t,"messages":[{"role":"user","content":"hello"}]}`, id+"/"+testcompat.Model, stream)
+			resp := postJSON(t, srv.URL+copilotMessages, body, nil)
+			result := readBody(t, resp)
+			if resp.StatusCode != 400 || len(requests) != 1 || !strings.Contains(result, `"type":"invalid_request_error"`) || strings.Contains(result, "private detail") {
+				t.Fatalf("got %d: %s", resp.StatusCode, result)
+			}
+		})
+	}
+}
+
 func TestCopilotNegotiationRejectedStreamIsNotReplayed(t *testing.T) {
 	paths := []string{copilotChat, copilotResponses, copilotMessages}
 	replies := []string{`{"error":{"code":"unsupported_api_for_model","message":"protocol rejected"}}`}
