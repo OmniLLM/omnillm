@@ -13,7 +13,6 @@ import (
 	"omnillm/internal/providers/types"
 	"omnillm/internal/serialization"
 	"omnillm/internal/translation/toolarguments"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -156,15 +155,6 @@ func handleResponses(c *gin.Context) {
 	}
 	if resolveFailed {
 		writeResolveProvidersError(c, lastErr, "server_error")
-		return
-	}
-	if strings.Contains(lastErr.Error(), "not found or no providers available") {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{
-				"message": lastErr.Error(),
-				"type":    "invalid_request_error",
-			},
-		})
 		return
 	}
 	writeProviderFailure(c, "server_error", lastErr)
