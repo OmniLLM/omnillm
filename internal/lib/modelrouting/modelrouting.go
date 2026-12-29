@@ -2,20 +2,25 @@
 package modelrouting
 
 import (
-	"fmt"
+	"errors"
 	"omnillm/internal/database"
 	"omnillm/internal/lib/catalogcache"
 	"omnillm/internal/providers/types"
 	"omnillm/internal/systemone"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 )
 
+var ErrCatalogUnavailable = errors.New("model catalog unavailable")
+
 type ResolvedModelRoute struct {
 	SelectedModel      *types.Model     `json:"selectedModel"`
 	CandidateProviders []types.Provider `json:"candidateProviders"`
 	AvailableModels    []types.Model    `json:"availableModels"`
+	// Copilot binds its wire protocol by exact, account-local catalog ID.
+	CopilotModelIDs map[string]string `json:"-"`
 }
 
 type ModelCache struct{ catalog *catalogcache.Cache }
@@ -46,11 +51,17 @@ func GetCachedOrFetchModels(provider types.Provider, cache *ModelCache) (*types.
 func GetEnabledModelsByProvider(providers []types.Provider, cache *ModelCache) (map[string][]types.Model, error) {
 	modelsByProvider := make(map[string][]types.Model)
 	stateCache := database.GetModelStateCache()
+	var discoveryErr error
 
 	for _, provider := range providers {
 		providerModels, err := GetCachedOrFetchModels(provider, cache)
-		if err != nil {
-			continue // Skip this provider if we can't get models
+		if err != nil || providerModels == nil || len(providerModels.Data) == 0 {
+			discoveryErr = ErrCatalogUnavailable
+			continue
+		}
+		if providerModels.Degraded {
+			// A fallback catalog can establish availability, but not absence.
+			discoveryErr = ErrCatalogUnavailable
 		}
 
 		instanceID := provider.GetInstanceID()
@@ -65,7 +76,7 @@ func GetEnabledModelsByProvider(providers []types.Provider, cache *ModelCache) (
 		modelsByProvider[instanceID] = enabledModels
 	}
 
-	return modelsByProvider, nil
+	return modelsByProvider, discoveryErr
 }
 
 func SortProvidersByPriority(providers []types.Provider) []types.Provider {
@@ -142,7 +153,7 @@ func resolveProvidersForOperation(providers []types.Provider, requestedModel, no
 		if len(providers) > 0 {
 			return &ResolvedModelRoute{CandidateProviders: []types.Provider{}}, nil
 		}
-		return nil, fmt.Errorf("no active providers available")
+		return nil, ErrCatalogUnavailable
 	}
 
 	// When a specific provider is pinned (e.g. from a virtual model upstream), skip
@@ -164,64 +175,66 @@ func resolveProvidersForOperation(providers []types.Provider, requestedModel, no
 		}, nil
 	}
 
-	modelsByProvider, err := GetEnabledModelsByProvider(activeProviders, cache)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get models by provider: %w", err)
-	}
-
-	// Collect all available models
-	var availableModels []types.Model
-	for _, models := range modelsByProvider {
-		availableModels = append(availableModels, models...)
-	}
-
-	// Find the selected model
-	var selectedModel *types.Model
-	for _, model := range availableModels {
-		if model.ID == requestedModel || model.ID == normalizedModel {
-			selectedModel = &model
-			break
-		}
-	}
-
-	if selectedModel == nil {
-		return &ResolvedModelRoute{
-			SelectedModel:      nil,
-			CandidateProviders: []types.Provider{},
-			AvailableModels:    availableModels,
-		}, nil
-	}
-
-	selectedModes := modelAPIModes(*selectedModel)
-
-	// Find candidate providers that have this model
-	var candidateProviders []types.Provider
+	modelsByProvider, discoveryErr := GetEnabledModelsByProvider(activeProviders, cache)
+	route := &ResolvedModelRoute{CopilotModelIDs: make(map[string]string)}
+	alias := alternateClaudeVersion(requestedModel)
 	for _, provider := range activeProviders {
-		providerModels := modelsByProvider[provider.GetInstanceID()]
-		for _, model := range providerModels {
-			if model.ID != requestedModel && (provider.GetID() == string(types.ProviderGitHubCopilot) || model.ID != normalizedModel) {
+		id := provider.GetInstanceID()
+		models := modelsByProvider[id]
+		route.AvailableModels = append(route.AvailableModels, models...)
+		alternative := normalizedModel
+		if provider.GetID() == string(types.ProviderGitHubCopilot) {
+			alternative = alias
+		}
+		match := catalogMatch(models, requestedModel, alternative)
+		if match == nil {
+			continue
+		}
+		if provider.GetID() == string(types.ProviderAlibaba) {
+			if modes := modelAPIModes(*match); len(modes) > 0 && !containsString(modes, "openai-compatible") {
 				continue
 			}
-			if provider.GetID() == string(types.ProviderAlibaba) && len(selectedModes) > 0 {
-				// Always use openai-compatible mode since we simplified the provider
-				providerMode := "openai-compatible"
-				if !containsString(selectedModes, providerMode) {
-					continue
-				}
-			}
-			candidateProviders = append(candidateProviders, provider)
-			break
+		}
+		if provider.GetID() == string(types.ProviderGitHubCopilot) {
+			route.CopilotModelIDs[id] = match.ID
+		}
+		if route.SelectedModel == nil || (route.SelectedModel.ID != requestedModel && match.ID == requestedModel) {
+			route.SelectedModel = match
+		}
+		route.CandidateProviders = append(route.CandidateProviders, provider)
+	}
+	if len(route.CandidateProviders) == 0 && discoveryErr != nil && !evaluation {
+		return nil, discoveryErr
+	}
+	route.CandidateProviders = SortProvidersByPriority(route.CandidateProviders)
+	return route, nil
+}
+
+var claudeVersion = regexp.MustCompile(`^(claude-(?:sonnet|opus|haiku)-[0-9]+)([.-])([0-9]+)$`)
+
+func alternateClaudeVersion(id string) string {
+	parts := claudeVersion.FindStringSubmatch(id)
+	if parts == nil {
+		return ""
+	}
+	separator := "."
+	if parts[2] == "." {
+		separator = "-"
+	}
+	return parts[1] + separator + parts[3]
+}
+
+func catalogMatch(models []types.Model, requested, alternative string) *types.Model {
+	var fallback *types.Model
+	for i := range models {
+		if models[i].ID == requested {
+			return &models[i]
+		}
+		if alternative != "" && models[i].ID == alternative {
+			fallback = &models[i]
 		}
 	}
-
-	// Sort providers by priority
-	candidateProviders = SortProvidersByPriority(candidateProviders)
-
-	return &ResolvedModelRoute{
-		SelectedModel:      selectedModel,
-		CandidateProviders: candidateProviders,
-		AvailableModels:    availableModels,
-	}, nil
+	return fallback
 }
 
 func modelAPIModes(model types.Model) []string {

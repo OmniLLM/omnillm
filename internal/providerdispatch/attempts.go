@@ -2,11 +2,12 @@ package providerdispatch
 
 import (
 	"errors"
-	"fmt"
 	"omnillm/internal/cif"
 	"omnillm/internal/lib/modelrouting"
 	"omnillm/internal/systemone"
 )
+
+var ErrModelNotFound = errors.New("model not found")
 
 type CandidateHandler func(candidate *Candidate, providerID string) error
 
@@ -53,16 +54,22 @@ func isAbort(err error) bool {
 
 func (e *Executor) TryAttempts(attempts []Attempt, request *cif.CanonicalRequest, cache *modelrouting.ModelCache, resolve ResolveFunc, onEmpty AttemptEmptyHandler, onError AttemptErrorHandler, handle CandidateHandler) error {
 	var lastErr error
+	lookupErr := ErrModelNotFound
 	previousUnavailable := true
 
 	for _, attempt := range attempts {
 		if attempt.OnlyIfPreviousUnavailable && !previousUnavailable {
 			continue
 		}
+		if attempt.OnlyIfPreviousUnavailable {
+			// The qualified fallback is scoped to one account. An unrelated
+			// failed catalog from the native name lookup cannot decide it.
+			lookupErr = ErrModelNotFound
+		}
 		prepared, err := e.PrepareCandidates(attempt, request, cache, resolve)
 		if err != nil {
-			if errors.Is(err, systemone.ErrUnsupported) {
-				lastErr = err
+			if errors.Is(err, systemone.ErrUnsupported) || errors.Is(err, modelrouting.ErrCatalogUnavailable) {
+				lookupErr = err
 				previousUnavailable = true
 				continue
 			}
@@ -74,7 +81,6 @@ func (e *Executor) TryAttempts(attempts []Attempt, request *cif.CanonicalRequest
 
 		if len(prepared) == 0 {
 			previousUnavailable = true
-			lastErr = fmt.Errorf("model '%s' not found or no providers available", attempt.RequestedModel)
 			if onEmpty != nil {
 				onEmpty(attempt)
 			}
@@ -95,5 +101,8 @@ func (e *Executor) TryAttempts(attempts []Attempt, request *cif.CanonicalRequest
 		}
 	}
 
-	return lastErr
+	if lastErr != nil {
+		return lastErr
+	}
+	return lookupErr
 }

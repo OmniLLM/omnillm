@@ -62,12 +62,19 @@ func (e *Executor) PrepareCandidates(attempt Attempt, request *cif.CanonicalRequ
 	for _, provider := range candidateProviders {
 		attemptRequest := *request
 		attemptRequest.Model = attempt.RequestedModel
-		if attempt.ProviderID == "" && provider.GetID() != string(types.ProviderGitHubCopilot) && attempt.NormalizedModel != "" {
+		advertised := modelRoute.CopilotModelIDs[provider.GetInstanceID()]
+		if advertised != "" {
+			attemptRequest.Model = advertised
+		} else if attempt.ProviderID == "" && provider.GetID() != string(types.ProviderGitHubCopilot) && attempt.NormalizedModel != "" {
 			attemptRequest.Model = attempt.NormalizedModel
 		}
 		candidate, err := e.BuildCandidate(provider, &attemptRequest)
 		if err != nil {
 			continue
+		}
+		if advertised != "" {
+			// Affinity is keyed by the client's spelling, not the wire ID.
+			candidate.CanonicalModel = attempt.RequestedModel
 		}
 		prepared = append(prepared, PreparedCandidate{
 			Candidate:  candidate,
@@ -75,6 +82,9 @@ func (e *Executor) PrepareCandidates(attempt Attempt, request *cif.CanonicalRequ
 		})
 	}
 
+	if len(prepared) == 0 {
+		return nil, fmt.Errorf("no executable adapters for matched providers")
+	}
 	return prepared, nil
 }
 

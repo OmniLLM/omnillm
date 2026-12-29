@@ -4,7 +4,10 @@ import (
 	"errors"
 	"net/http"
 	"omnillm/internal/cif"
+	"omnillm/internal/lib/modelrouting"
+	"omnillm/internal/providerdispatch"
 	"omnillm/internal/systemone"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
@@ -64,6 +67,18 @@ func recordAttemptedCandidate(c *gin.Context, providerID, upstreamModel string) 
 	c.Set("last_attempt_upstream_model", upstreamModel)
 }
 
+func writeModelError(c *gin.Context, status int, kind, message string) {
+	detail := gin.H{"type": kind, "code": kind, "message": message}
+	if strings.HasPrefix(c.Request.URL.Path, "/v1beta/models/") {
+		detail["code"] = status
+		detail["status"] = "NOT_FOUND"
+		if status == http.StatusServiceUnavailable {
+			detail["status"] = "UNAVAILABLE"
+		}
+	}
+	c.JSON(status, gin.H{"type": "error", "error": detail})
+}
+
 func writeProviderFailure(c *gin.Context, defaultType string, lastErr error) {
 	// A client disconnect is not a provider failure.  Log it at info level and
 	// skip the JSON body entirely -- nobody is listening on the other end, and
@@ -74,6 +89,14 @@ func writeProviderFailure(c *gin.Context, defaultType string, lastErr error) {
 		return
 	}
 
+	if errors.Is(lastErr, providerdispatch.ErrModelNotFound) {
+		writeModelError(c, http.StatusNotFound, "model_not_found", "The requested model is unavailable. Check /v1/models for enabled model IDs.")
+		return
+	}
+	if errors.Is(lastErr, modelrouting.ErrCatalogUnavailable) {
+		writeModelError(c, http.StatusServiceUnavailable, "model_catalog_unavailable", "Model discovery is temporarily unavailable. Try again later.")
+		return
+	}
 	errMsg := "All providers failed"
 	if errors.Is(lastErr, systemone.ErrUnsupported) {
 		errMsg = systemone.ErrUnsupported.Error()
