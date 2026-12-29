@@ -17,6 +17,10 @@ import (
 // SetGitHubToken sets the long-lived GitHub OAuth token (used for Copilot token refresh)
 func (p *GitHubCopilotProvider) SetGitHubToken(token string) {
 	p.mu.Lock()
+	if p.githubToken != token {
+		p.token, p.expiresAt = "", 0
+	}
+	p.shapeCache = nil
 	p.githubToken = token
 	p.generation++
 	p.rejected = false
@@ -166,6 +170,9 @@ func (p *GitHubCopilotProvider) LoadFromDB() error {
 		return fmt.Errorf("failed to parse token data: %w", err)
 	}
 
+	p.mu.Lock()
+	p.generation++
+	p.shapeCache = nil
 	p.accountID, _ = tokenData["github_account_id"].(string)
 	if gt, ok := tokenData["github_token"].(string); ok {
 		p.githubToken = gt
@@ -182,13 +189,16 @@ func (p *GitHubCopilotProvider) LoadFromDB() error {
 		}
 	}
 
-	// If we have a GitHub token, refresh the Copilot token if expired
-	if p.githubToken != "" && (p.token == "" || time.Now().Unix() > p.expiresAt-300) {
+	refresh := p.githubToken != "" && (p.token == "" || time.Now().Unix() > p.expiresAt-300)
+	p.mu.Unlock()
+	if refresh {
 		if err := p.RefreshToken(); err != nil {
 			log.Warn().Err(err).Str("provider", p.instanceID).Msg("Failed to refresh token on load")
 		}
 	}
 
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if p.token != "" {
 		log.Info().Str("provider", p.instanceID).Msg("Loaded saved token")
 	}

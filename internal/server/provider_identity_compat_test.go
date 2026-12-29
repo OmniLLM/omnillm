@@ -21,7 +21,7 @@ import (
 func TestProviderLeasesPreserveClientToolLoops(t *testing.T) {
 	var expected []testcompat.ToolExchange
 	turn := 0
-	registerStubProvider(t, testcompat.Model, func(_ context.Context, request *cif.CanonicalRequest) (*cif.CanonicalResponse, error) {
+	execute := func(_ context.Context, request *cif.CanonicalRequest) (*cif.CanonicalResponse, error) {
 		assertCompatibilityExchanges(t, request.Messages, expected[:turn])
 		if turn == len(expected) {
 			return &cif.CanonicalResponse{
@@ -41,12 +41,13 @@ func TestProviderLeasesPreserveClientToolLoops(t *testing.T) {
 			}},
 			StopReason: cif.StopReasonToolUse,
 		}, nil
-	}, nil)
+	}
 	srv := newTestServer(t)
 	defer srv.Close()
 
 	for _, fixture := range testcompat.ClientCacheFixtures() {
 		t.Run(fixture.Name, func(t *testing.T) {
+			registerStubProvider(t, fixture.Model, execute, nil)
 			expected = append([]testcompat.ToolExchange{}, fixture.Exchanges...)
 			request := append(json.RawMessage{}, fixture.Request...)
 			if fixture.Name == "claude-code" {

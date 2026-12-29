@@ -1,6 +1,4 @@
-// Package providermodels is the single source of truth for upstream API shape
-// selection.  Every provider adapter must consult UpstreamAPI() instead of
-// maintaining its own ad-hoc heuristics.
+// Package providermodels supplies provider-level upstream API defaults.
 //
 // Design mirrors LiteLLM's model_prices_and_context_window approach: a
 // declarative table of provider → upstream API shape that adapters consume.
@@ -13,7 +11,7 @@
 //
 // # Mapping (provider-level, not per-model)
 //
-//	github-copilot    → chat.completions  (Copilot exposes the chat completions API)
+//	github-copilot    → dynamic (selected from the account catalog)
 //	azure-openai      → responses         (Azure OpenAI uses the Responses API)
 //	alibaba           → chat.completions
 //	kimi              → chat.completions
@@ -26,6 +24,9 @@ import "strings"
 type APIShape string
 
 const (
+	// Dynamic requires negotiation by the provider adapter.
+	Dynamic APIShape = "dynamic"
+
 	// ChatCompletions is the OpenAI-compatible /chat/completions protocol.
 	ChatCompletions APIShape = "chat.completions"
 
@@ -37,8 +38,7 @@ const (
 // Provider IDs match types.ProviderID constants.
 // Unlisted providers default to ChatCompletions.
 var table = map[string]APIShape{
-	// Copilot exposes the OpenAI chat completions API for all models.
-	"github-copilot": ChatCompletions,
+	"github-copilot": Dynamic,
 
 	// Azure OpenAI uses the Responses API for all models.
 	"azure-openai": Responses,

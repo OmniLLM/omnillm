@@ -4,6 +4,13 @@ import "omnillm/internal/cif"
 
 const skipThoughtSignatureValidator = "skip_thought_signature_validator"
 
+func FunctionResponse(result cif.CIFToolResultPart) map[string]any {
+	if object, ok := result.RawOutput.(map[string]any); ok {
+		return object
+	}
+	return map[string]any{"output": result.Content}
+}
+
 // CIFMessagesToGemini converts CIF messages to the Google Gemini contents format.
 func CIFMessagesToGemini(messages []cif.CIFMessage) []map[string]interface{} {
 	var contents []map[string]interface{}
@@ -24,12 +31,11 @@ func CIFMessagesToGemini(messages []cif.CIFMessage) []map[string]interface{} {
 					if toolName == "" {
 						toolName = toolCallNamesByID[p.ToolCallID]
 					}
-					parts = append(parts, map[string]interface{}{
-						"functionResponse": map[string]interface{}{
-							"name":     toolName,
-							"response": map[string]interface{}{"output": p.Content},
-						},
-					})
+					response := map[string]any{"name": toolName, "response": FunctionResponse(p)}
+					if _, native := p.RawOutput.(map[string]any); native && p.ToolCallID != "" {
+						response["id"] = p.ToolCallID
+					}
+					parts = append(parts, map[string]interface{}{"functionResponse": response})
 				case cif.CIFImagePart:
 					if p.Data != nil {
 						parts = append(parts, map[string]interface{}{

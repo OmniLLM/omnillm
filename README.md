@@ -35,19 +35,31 @@ OmniLLM centralizes that into one gateway with:
 
 - OpenAI-compatible endpoints: `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`, `/v1/responses`
 - Anthropic-compatible endpoints: `/v1/messages`, `/v1/messages/count_tokens`
+- Gemini CLI: native `generateContent` and `streamGenerateContent` (SSE) under `/v1beta/models/`
 - provider priority and automatic fallback
 - virtual models with round-robin, random, priority, and weighted strategies
 - an admin UI for providers, logs, chat sessions, metering, access tokens, settings, and tool configs
 
 ## Screenshots
 
-![OmniLLM Admin Console](docs/assets/admin-console.png)
+The **Providers** page shows two example servers, Local East and Local West, with three models enabled on each.
 
-Additional views:
+![OmniLLM admin console showing both providers active and authenticated](docs/assets/admin-console.png)
 
-- Chat: ![Chat Interface](docs/assets/chat.png)
-- Virtual Models: ![Virtual Models](docs/assets/virtual-models.png)
-- ToolConfig: ![ToolConfig](docs/assets/toolconfig.png)
+Run `omnillm provider list` and `omnillm virtualmodel list` to see the same providers and the routing strategy for each virtual model.
+
+![CLI output showing two providers, priority routing for code-assist, and round-robin routing for quick-chat](docs/assets/cli.png)
+
+<details>
+<summary>Virtual Models, Chat, and Tool Config</summary>
+
+![Virtual Models showing the upstream servers for code-assist and quick-chat](docs/assets/virtual-models.png)
+
+![Chat with the Code Assistant virtual model about setting up a backup server](docs/assets/chat.png)
+
+![Tool Config editing the default model and environment variables for Claude Code](docs/assets/toolconfig.png)
+
+</details>
 
 ## Quick Start
 
@@ -273,6 +285,14 @@ The current codebase supports these provider families in user-facing flows:
 | OpenAI (ChatGPT) | ChatGPT OAuth (PKCE) | Browser sign-in; uses a ChatGPT subscription instead of an API key |
 | Antigravity | Google OAuth | Onboarded through the admin OAuth flow |
 
+For GitHub Copilot, OmniLLM reads `supported_endpoints` from the signed-in
+account's `/models` catalog. Among compatible HTTP endpoints it prefers
+`/v1/messages`, then `/responses`, then `/chat/completions`. Native custom tools
+and `previous_response_id` require Responses. Missing, unknown or WebSocket-only
+endpoints make that candidate unavailable; OmniLLM does not guess from the model
+name. Native Messages requests retain compatible fields, `anthropic-version`
+and `anthropic-beta`, but use Copilot authentication.
+
 The admin UI and CLI add providers through auth-first onboarding: credentials or OAuth are validated before the provider instance is registered, so failed setup attempts do not leave unauthenticated placeholder providers behind. The same login flow can re-authenticate an existing provider without replacing its instance.
 
 See [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md) if you want to add another provider.
@@ -295,6 +315,29 @@ See [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md) if you want to add an
 |---|---|
 | `POST` | `/v1/messages` |
 | `POST` | `/v1/messages/count_tokens` |
+
+### Gemini CLI
+
+Use **Gemini API key** mode (`security.auth.selectedType` set to `gemini-api-key`
+in `~/.gemini/settings.json`). Set `OMNILLM_API_KEY` to your gateway credential
+and `MODEL_ID` to an available ID from `GET /v1/models`. Use the gateway origin,
+not a URL ending in `/v1`. In a trusted workspace, run:
+
+```sh
+GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:5000 \
+GEMINI_API_KEY="$OMNILLM_API_KEY" \
+GEMINI_API_KEY_AUTH_MECHANISM=bearer \
+gemini --model "$MODEL_ID" -p "Read README.md and summarize it."
+```
+
+| Method | Route |
+|---|---|
+| `POST` | `/v1beta/models/{model}:generateContent` |
+| `POST` | `/v1beta/models/{model}:streamGenerateContent?alt=sse` |
+
+Both routes support a single candidate and client-executed functions. The
+model can use any compatible configured provider. These routes do not provide
+Google account sign-in, Vertex AI, or Google-hosted tools.
 
 ### Utility routes
 

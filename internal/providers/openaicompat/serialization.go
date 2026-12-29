@@ -9,17 +9,14 @@
 package openaicompat
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"omnillm/internal/cif"
-	"omnillm/internal/providers/shared"
 	"strings"
 
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
+	"omnillm/internal/cif"
+	"omnillm/internal/providers/shared"
 )
 
 type PromptCacheMode string
@@ -317,18 +314,6 @@ func cifAssistantMsg(m cif.CIFAssistantMessage, inlineCache bool) Message {
 // ─── Response → CIF ──────────────────────────────────────────────────────────
 
 // ParseChatResponse converts a non-streaming ChatResponse to CIF.
-func usageToCIF(usage *Usage) *cif.CIFUsage {
-	if usage == nil {
-		return nil
-	}
-	var cached *int
-	if usage.PromptTokensDetails != nil {
-		value := usage.PromptTokensDetails.CachedTokens
-		cached = &value
-	}
-	return cif.UsageFromTotal(usage.PromptTokens, usage.CompletionTokens, cached)
-}
-
 func ParseChatResponse(resp *ChatResponse) *cif.CanonicalResponse {
 	result := &cif.CanonicalResponse{
 		ID:         resp.ID,
@@ -355,189 +340,16 @@ func ParseChatResponse(resp *ChatResponse) *cif.CanonicalResponse {
 			})
 		}
 	}
-	if resp.Usage != nil {
-		var cached *int
-		if resp.Usage.PromptTokensDetails != nil {
-			cachedValue := resp.Usage.PromptTokensDetails.CachedTokens
-			cached = &cachedValue
-		}
-		result.Usage = cif.UsageFromTotal(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cached)
-	}
+	result.Usage = resp.Usage.ToCIF()
 	return result
 }
 
 // StopReason maps an OpenAI finish_reason string to a CIF stop reason.
 func StopReason(reason string) cif.CIFStopReason {
-	switch reason {
-	case "stop":
-		return cif.StopReasonEndTurn
-	case "length":
-		return cif.StopReasonMaxTokens
-	case "tool_calls":
-		return cif.StopReasonToolUse
-	case "content_filter":
-		return cif.StopReasonContentFilter
-	default:
-		return cif.StopReasonEndTurn
-	}
+	return shared.OpenAIStopReason(reason)
 }
 
-// ─── SSE parser ───────────────────────────────────────────────────────────────
-
-// ParseSSE reads an OpenAI-compatible SSE stream and emits CIF events on
-// eventCh.  The channel is closed when the stream ends or on error.
-//
-// Quirks handled:
-//   - reasoning_content deltas → CIFThinkingPart / ThinkingDelta (Qwen3 / o1)
-//   - finish_reason "stop" when tool calls were observed → upgraded to ToolUse
-//   - tool_call.index continuations mapped across chunks
+// ParseSSE converts a Chat Completions stream to CIF and closes eventCh.
 func ParseSSE(ctx context.Context, body io.ReadCloser, eventCh chan cif.CIFStreamEvent) {
-	defer body.Close()
-	defer close(eventCh)
-	// When the request context is cancelled (client disconnect), close the body
-	// so the scanner's Read call unblocks and the goroutine exits cleanly.
-	stop := context.AfterFunc(ctx, func() { body.Close() })
-	defer stop()
-
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 4*1024), 1024*1024)
-
-	var streamStartSent bool
-	var contentBlockIndex int
-	providerToolIndexToBlock := map[int]int{}
-	toolCallsSeen := map[int]bool{}
-	var thinkingBlockOpen bool
-	const thinkingIdx = -1 // placed before text/tool blocks
-
-	var pendingStop *cif.CIFStopReason
-	var pendingUsage *cif.CIFUsage
-
-	emitEnd := func() {
-		stopReason := cif.StopReasonEndTurn
-		if pendingStop != nil {
-			stopReason = *pendingStop
-		} else if len(toolCallsSeen) > 0 {
-			stopReason = cif.StopReasonToolUse
-		}
-		eventCh <- cif.CIFStreamEnd{Type: "stream_end", StopReason: stopReason, Usage: pendingUsage}
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		data := strings.TrimPrefix(line, "data: ")
-		if data == "[DONE]" {
-			emitEnd()
-			return
-		}
-
-		var chunk StreamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			log.Warn().Err(err).Msg("openaicompat: failed to parse SSE chunk")
-			continue
-		}
-
-		if !streamStartSent {
-			eventCh <- cif.CIFStreamStart{Type: "stream_start", ID: chunk.ID, Model: chunk.Model}
-			streamStartSent = true
-		}
-
-		if len(chunk.Choices) == 0 {
-			pendingUsage = usageToCIF(chunk.Usage)
-			continue
-		}
-		choice := chunk.Choices[0]
-
-		if choice.FinishReason != "" {
-			stopReason := StopReason(choice.FinishReason)
-			if stopReason != cif.StopReasonToolUse && len(toolCallsSeen) > 0 {
-				stopReason = cif.StopReasonToolUse
-			}
-			pendingStop = &stopReason
-			if chunk.Usage != nil {
-				pendingUsage = usageToCIF(chunk.Usage)
-			}
-			continue
-		}
-
-		delta := choice.Delta
-
-		// reasoning_content (Qwen3 thinking / o1 reasoning).
-		if delta.ReasoningContent != "" {
-			if !thinkingBlockOpen {
-				eventCh <- cif.CIFContentDelta{
-					Type:         "content_delta",
-					Index:        thinkingIdx,
-					ContentBlock: cif.CIFThinkingPart{Type: "thinking", Thinking: ""},
-					Delta:        cif.ThinkingDelta{Type: "thinking_delta", Thinking: delta.ReasoningContent},
-				}
-				thinkingBlockOpen = true
-			} else {
-				eventCh <- cif.CIFContentDelta{
-					Type:  "content_delta",
-					Index: thinkingIdx,
-					Delta: cif.ThinkingDelta{Type: "thinking_delta", Thinking: delta.ReasoningContent},
-				}
-			}
-		}
-
-		if delta.Content != "" {
-			eventCh <- cif.CIFContentDelta{
-				Type:         "content_delta",
-				Index:        contentBlockIndex,
-				ContentBlock: cif.CIFTextPart{Type: "text", Text: ""},
-				Delta:        cif.TextDelta{Type: "text_delta", Text: delta.Content},
-			}
-		}
-
-		for _, tc := range delta.ToolCalls {
-			idx := tc.Index
-			// DashScope sends call_id instead of id; accept either.
-			toolCallID := firstNonEmpty(tc.ID, tc.CallID)
-			if toolCallID != "" {
-				contentBlockIndex++
-				providerToolIndexToBlock[idx] = contentBlockIndex
-				toolCallsSeen[idx] = true
-				eventCh <- cif.CIFContentDelta{
-					Type:  "content_delta",
-					Index: contentBlockIndex,
-					ContentBlock: cif.CIFToolCallPart{
-						Type:          "tool_call",
-						ToolCallID:    toolCallID,
-						ToolName:      tc.Function.Name,
-						ToolArguments: map[string]interface{}{},
-					},
-					Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: ""},
-				}
-				// Some providers send complete args in the same chunk as the ID.
-				if tc.Function.Arguments != "" {
-					eventCh <- cif.CIFContentDelta{
-						Type:  "content_delta",
-						Index: contentBlockIndex,
-						Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: tc.Function.Arguments},
-					}
-				}
-			} else if tc.Function.Arguments != "" {
-				blockIdx, exists := providerToolIndexToBlock[idx]
-				if !exists {
-					continue
-				}
-				eventCh <- cif.CIFContentDelta{
-					Type:  "content_delta",
-					Index: blockIdx,
-					Delta: cif.ToolArgumentsDelta{Type: "tool_arguments_delta", PartialJSON: tc.Function.Arguments},
-				}
-			}
-		}
-	}
-
-	if err := scanner.Err(); err != nil && !shared.IsBenignStreamEndError(ctx, err) {
-		zerolog.Ctx(ctx).Error().Err(err).Str("provider", "openaicompat").Msg("SSE scanner error")
-		eventCh <- cif.CIFStreamError{
-			Type:  "stream_error",
-			Error: cif.ErrorInfo{Type: "stream_error", Message: err.Error()},
-		}
-	}
+	shared.ParseOpenAISSE(ctx, body, eventCh)
 }

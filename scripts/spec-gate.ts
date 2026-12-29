@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { basename, join, relative, resolve } from "node:path"
+import { requiresClientVerification, validateClientVerification } from "./client-verification"
 
 export interface GateInput {
   baseRef?: string
@@ -206,6 +207,24 @@ export function evaluateGate(input: GateInput = {}): GateResult {
 
   if (codeFiles.length > 0 && activeIds.length === 0 && archivedIds.length === 0 && !exemption) {
     errors.push(GATE_ERRORS.codeWithoutChange)
+  }
+  if (codeFiles.some(requiresClientVerification)) {
+    const reports = [...activeIds, ...archivedIds.map((id) => `archive/${id}`)]
+      .map((id) => `openspec/changes/${id}/client-verification.json`)
+      .filter((path) => paths.includes(path))
+    if (reports.length === 0 && !exemption) {
+      errors.push("client-facing changes require client-verification.json in the affected OpenSpec change")
+    }
+    for (const path of reports) {
+      const file = join(repoRoot, path)
+      if (!existsSync(file)) {
+        errors.push(`${path}: missing verification report`)
+        continue
+      }
+      for (const error of validateClientVerification(readFileSync(file, "utf8"))) {
+        errors.push(`${path}: ${error}`)
+      }
+    }
   }
   if (codeFiles.length === 0) messages.push("No code changes detected; spec artifact requirement skipped.")
   if (exemption) messages.push(`WARNING: SPEC-EXEMPT used: ${exemption}`)

@@ -52,16 +52,11 @@ func newChatCompletionHandler(options ChatCompletionOptions) *chatCompletionHand
 	}
 }
 
-func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
-	// Type assertion is zero-allocation vs fmt.Sprintf("%v", requestID)
-	requestID, _ := c.Get("request_id")
-	requestIDStr, _ := requestID.(string)
-	startTime := time.Now()
-
+func (h *chatCompletionHandler) admitGeneration(c *gin.Context) bool {
 	// Check rate limits
 	if err := h.rateLimiter.CheckAndWait(c.Request.Context()); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return
+			return false
 		}
 		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error": gin.H{
@@ -69,7 +64,7 @@ func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
 				"type":    "rate_limit_exceeded",
 			},
 		})
-		return
+		return false
 	}
 
 	// Manual approval if enabled
@@ -81,8 +76,17 @@ func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
 					"type":    "request_rejected",
 				},
 			})
-			return
+			return false
 		}
+	}
+	return true
+}
+
+func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
+	requestIDStr := c.GetString("request_id")
+	startTime := time.Now()
+	if !h.admitGeneration(c) {
+		return
 	}
 
 	// Parse request body and convert to CIF.
@@ -136,6 +140,16 @@ func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
 		}
 	}
 
+	dispatchGeneration(c, canonicalRequest, func(candidate *providerdispatch.Candidate, providerID string) error {
+		if candidate.Request.Stream {
+			return handleStreamingResponse(c, candidate.Adapter, candidate.Request, requestIDStr, originalModel, providerID, startTime)
+		}
+		return handleNonStreamingResponse(c, candidate.Adapter, candidate.Request, requestIDStr, originalModel, providerID, startTime)
+	})
+}
+
+func dispatchGeneration(c *gin.Context, canonicalRequest *cif.CanonicalRequest, handle providerdispatch.CandidateHandler) {
+	requestIDStr := c.GetString("request_id")
 	providers, releaseProviders, ok := borrowModelProviders(c)
 	if !ok {
 		return
@@ -174,19 +188,20 @@ func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
 				log.Debug().Str("request_id", requestIDStr).Str("from", candidate.CanonicalModel).Str("to", candidate.UpstreamModel).Msg("Remapped model name")
 			}
 
-			var err error
-			if candidate.Request.Stream {
-				err = handleStreamingResponse(c, candidate.Adapter, candidate.Request, requestIDStr, originalModel, providerID, startTime)
-			} else {
-				err = handleNonStreamingResponse(c, candidate.Adapter, candidate.Request, requestIDStr, originalModel, providerID, startTime)
+			if err := c.Request.Context().Err(); err != nil {
+				return providerdispatch.Abort(err)
 			}
+			err := handle(candidate, providerID)
 			if err != nil {
-				if isClientCanceled(c, err) {
+				if c.Request.Context().Err() != nil {
 					log.Info().
 						Str("request_id", requestIDStr).
 						Str("provider", providerID).
 						Str("upstream_model", candidate.UpstreamModel).
 						Msg("Client canceled request, abandoning failover")
+					return providerdispatch.Abort(err)
+				}
+				if c.Writer.Written() {
 					return providerdispatch.Abort(err)
 				}
 				log.Warn().Err(err).
@@ -200,7 +215,7 @@ func (h *chatCompletionHandler) handleChatCompletions(c *gin.Context) {
 			return err
 		},
 	)
-	if lastErr == nil {
+	if lastErr == nil || c.Writer.Written() || c.Request.Context().Err() != nil {
 		return
 	}
 

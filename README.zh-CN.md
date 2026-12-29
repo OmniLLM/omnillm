@@ -31,19 +31,31 @@ OmniLLM 把这些能力集中到一个入口，提供：
 
 - OpenAI 兼容端点：`/v1/chat/completions`、`/v1/models`、`/v1/embeddings`、`/v1/responses`
 - Anthropic 兼容端点：`/v1/messages`、`/v1/messages/count_tokens`
+- Gemini CLI：`/v1beta/models/` 下的原生 `generateContent` 和 `streamGenerateContent`（SSE）
 - 提供商优先级和自动故障转移
 - 支持轮询、随机、优先级、加权策略的虚拟模型
 - 管理后台，用于提供商、日志、聊天会话、计量、访问令牌、设置和 ToolConfig
 
 ## 界面截图
 
-![OmniLLM 管理控制台](docs/assets/admin-console.png)
+**提供者**页面展示了两个示例服务器 Local East 和 Local West，各启用了三个模型。
 
-其他页面：
+![OmniLLM 管理控制台中的两个提供商均已激活并通过认证](docs/assets/admin-console.zh-CN.png)
 
-- Chat: ![聊天界面](docs/assets/chat.png)
-- 虚拟模型: ![虚拟模型](docs/assets/virtual-models.png)
-- ToolConfig: ![ToolConfig](docs/assets/toolconfig.png)
+在命令行运行 `omnillm provider list` 和 `omnillm virtualmodel list`，可以查看这两个提供商以及虚拟模型的路由策略。
+
+![CLI 列出两个提供商，code-assist 使用优先级路由，quick-chat 使用轮询路由](docs/assets/cli.png)
+
+<details>
+<summary>虚拟模型、聊天和工具配置</summary>
+
+![虚拟模型页面展示 code-assist 和 quick-chat 的上游服务器](docs/assets/virtual-models.zh-CN.png)
+
+![在聊天页面与 Code Assistant 虚拟模型讨论如何设置备用服务器](docs/assets/chat.zh-CN.png)
+
+![在工具配置页面编辑 Claude Code 的默认模型和环境变量](docs/assets/toolconfig.zh-CN.png)
+
+</details>
 
 ## 快速开始
 
@@ -245,6 +257,12 @@ OmniLLM 可以统一管理 Claude Code、Codex、Droid、OpenCode、AMP 等工�
 | Codex | API key | OpenAI Codex 集成 |
 | Antigravity | Google OAuth | 通过管理后台 OAuth 流程接入 |
 
+GitHub Copilot 根据登录账号 `/models` 目录中的 `supported_endpoints` 选择协议。
+在能满足请求的 HTTP 端点中，依次优先使用 `/v1/messages`、`/responses`、
+`/chat/completions`。原生自定义工具和 `previous_response_id` 需要 Responses。
+端点缺失、无法识别或仅支持 WebSocket 时，该候选不可用，不根据模型名猜测。
+原生 Messages 请求保留兼容字段、`anthropic-version` 和 `anthropic-beta`，认证使用 Copilot 凭据。
+
 如果你要新增一个提供商，可以参考 [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md)。
 
 ## API 兼容面
@@ -265,6 +283,28 @@ OmniLLM 可以统一管理 Claude Code、Codex、Droid、OpenCode、AMP 等工�
 |---|---|
 | `POST` | `/v1/messages` |
 | `POST` | `/v1/messages/count_tokens` |
+
+### Gemini CLI
+
+选择 **Gemini API 密钥**模式（在 `~/.gemini/settings.json` 中将
+`security.auth.selectedType` 设为 `gemini-api-key`）。将 `OMNILLM_API_KEY`
+设为网关凭据，`MODEL_ID` 设为 `GET /v1/models` 返回的可用模型 ID。
+网关地址末尾不要加 `/v1`。在受信任的工作目录中运行：
+
+```sh
+GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:5000 \
+GEMINI_API_KEY="$OMNILLM_API_KEY" \
+GEMINI_API_KEY_AUTH_MECHANISM=bearer \
+gemini --model "$MODEL_ID" -p "读取 README.md 并总结内容。"
+```
+
+| 方法 | 路由 |
+|---|---|
+| `POST` | `/v1beta/models/{model}:generateContent` |
+| `POST` | `/v1beta/models/{model}:streamGenerateContent?alt=sse` |
+
+两个端点均支持单个候选回复和由客户端执行的函数调用，可使用任意已配置且兼容的提供商。
+这些端点不提供 Google 账号登录、Vertex AI 或 Google 托管工具。
 
 ### 工具路由
 

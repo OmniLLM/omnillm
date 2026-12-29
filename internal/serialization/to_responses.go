@@ -380,6 +380,20 @@ func ConvertCIFEventToResponsesSSE(event cif.CIFStreamEvent, state *ResponsesStr
 			state.ContentDoneByIndex[contentIndex] = true
 		}
 
+	case cif.CIFStreamError:
+		events = append(events, map[string]interface{}{
+			"type": "response.failed",
+			"response": map[string]interface{}{
+				"id":         state.ResponseID,
+				"object":     "response",
+				"status":     "failed",
+				"model":      state.Model,
+				"error":      map[string]interface{}{"code": e.Error.Type, "message": e.Error.Message},
+				"output":     []interface{}{},
+				"created_at": time.Now().Unix(),
+			},
+		})
+
 	case cif.CIFStreamEnd:
 		// Close any text/thinking blocks whose providers omitted block stops.
 		for contentIndex := 0; contentIndex < len(state.ContentIndexByCIF); contentIndex++ {

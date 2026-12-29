@@ -12,6 +12,7 @@ import (
 	"omnillm/internal/lib/responsecache"
 	"omnillm/internal/providerdispatch"
 	"omnillm/internal/providers/types"
+	"omnillm/internal/registry"
 	"omnillm/internal/serialization"
 	"omnillm/internal/translation/toolarguments"
 	"strings"
@@ -82,15 +83,22 @@ func handleMessages(c *gin.Context) {
 	}
 	logLatencyProbe(requestIDStr, "anthropic_parse", startTime)
 
-	// Parse into map for tool loop logging (lazy: only if logger is active)
+	// Inspect native-only fields before looking up a canonical cache entry.
 	var payloadMap map[string]interface{}
-	_ = json.Unmarshal(body, &payloadMap)
+	if err := json.Unmarshal(body, &payloadMap); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": parseRequestMessage(err)}})
+		return
+	}
 	logRawAnthropicToolLoopPayload(requestIDStr, payloadMap)
 
 	originalModel := prepareCanonicalRequest(c, canonicalRequest, "anthropic")
 	logAnthropicToolLoopRequest(requestIDStr, canonicalRequest)
 
-	if hit := lookupResponseCache(c, canonicalRequest, requestIDStr); hit != nil {
+	var hit *cif.CanonicalResponse
+	if responsecache.LoadConfig().Enabled && (cacheableMessagesInput(c.Request.Header, payloadMap) || !hasActiveCopilot()) {
+		hit = lookupResponseCache(c, canonicalRequest, requestIDStr)
+	}
+	if hit != nil {
 		cachePolicy := claudeCodeToolArgumentPolicy(c.GetHeader("User-Agent"), requestIDStr, hit.Model, "response-cache", canonicalRequest.Stream, true)
 		hit = toolarguments.NormalizeResponseWithPolicy(hit, canonicalRequest.Tools, cachePolicy)
 		suppressThinking := !strings.Contains(c.GetHeader("anthropic-beta"), "interleaved-thinking")
@@ -164,6 +172,11 @@ func handleMessages(c *gin.Context) {
 				Str("upstream_model", candidate.UpstreamModel).
 				Msg("Converted CIF request to upstream model API")
 
+			if native, ok := candidate.Adapter.(interface {
+				SetMessagesInput([]byte, string, string, []string)
+			}); ok {
+				native.SetMessagesInput(body, originalModel, c.GetHeader("Anthropic-Version"), c.Request.Header.Values("Anthropic-Beta"))
+			}
 			var err error
 			if candidate.Request.Stream {
 				err = handleAnthropicStreamingResponse(c, candidate.Adapter, candidate.Request, requestIDStr, originalModel, providerID, startTime)
@@ -199,6 +212,89 @@ func handleMessages(c *gin.Context) {
 		return
 	}
 	writeProviderFailure(c, "api_error", lastErr)
+}
+
+func hasActiveCopilot() bool {
+	for _, provider := range registry.GetProviderRegistry().GetActiveProviders() {
+		if provider.GetID() == string(types.ProviderGitHubCopilot) {
+			return true
+		}
+	}
+	return false
+}
+
+// Native fields not represented in CIF must not collide with a canonical cache key.
+func cacheableMessagesInput(headers http.Header, payload map[string]any) bool {
+	if len(headers.Values("Anthropic-Beta")) != 0 {
+		return false
+	}
+	if version := headers.Get("Anthropic-Version"); version != "" && version != "2023-06-01" {
+		return false
+	}
+	for key, value := range payload {
+		switch key {
+		case "model", "max_tokens", "temperature", "top_p", "stop_sequences", "stream", "cache_control":
+		case "system":
+			if _, ok := value.(string); !ok {
+				return false
+			}
+		case "messages", "tools":
+			items, _ := value.([]any)
+			for _, item := range items {
+				obj, _ := item.(map[string]any)
+				if key == "messages" {
+					if len(obj) != 2 || !cacheableMessagesContent(obj["content"]) {
+						return false
+					}
+					continue
+				}
+				for field := range obj {
+					switch field {
+					case "name", "description", "input_schema", "cache_control":
+					default:
+						return false
+					}
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func cacheableMessagesContent(content any) bool {
+	if _, ok := content.(string); ok {
+		return true
+	}
+	blocks, ok := content.([]any)
+	if !ok {
+		return false
+	}
+	for _, raw := range blocks {
+		block, _ := raw.(map[string]any)
+		switch block["type"] {
+		case "text":
+			if len(block) != 2 || block["text"] == nil {
+				return false
+			}
+		case "tool_use":
+			if len(block) != 4 || block["id"] == nil || block["name"] == nil || block["input"] == nil {
+				return false
+			}
+		case "tool_result":
+			_, hasError := block["is_error"]
+			if block["tool_use_id"] == nil || (!hasError && len(block) != 3) || (hasError && len(block) != 4) {
+				return false
+			}
+			if _, ok := block["content"].(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func handleAnthropicNonStreamingResponse(c *gin.Context, adapter types.ProviderAdapter, canonicalRequest *cif.CanonicalRequest, requestID, originalModel, providerID string, startTime time.Time) error {
@@ -281,11 +377,7 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 
 	acc, cacheState := newResponseCacheStreamAccumulator(c)
 
-	// streamTerminated records whether a well-formed terminal event sequence
-	// (message_delta + message_stop, or an error event) was written. If the
-	// upstream channel closes or the context is cancelled before that, we
-	// synthesise the terminal events so the client does not see a truncated
-	// stream ("Connection closed mid-response").
+	// Only synthesize a stop for legacy adapters that close without an outcome.
 	streamTerminated := false
 
 	c.Stream(func(w io.Writer) bool {
@@ -294,7 +386,7 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 			return false
 		case event, ok := <-eventCh:
 			if !ok {
-				if !streamTerminated {
+				if !streamTerminated && ctx.Err() == nil {
 					if finalEvents := serialization.FinalizeAnthropicStream(state, cif.StopReasonEndTurn); len(finalEvents) > 0 {
 						log.Warn().
 							Str("request_id", requestID).
@@ -375,23 +467,6 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 			}
 
 			if errEvt, isErr := event.(cif.CIFStreamError); isErr {
-				// The error event has already been written to the wire above.
-				// Follow it with a well-formed terminal sequence so clients that
-				// ignore mid-stream error events still see a complete message
-				// rather than a truncated one.
-				if finalEvents := serialization.FinalizeAnthropicStream(state, cif.StopReasonEndTurn); len(finalEvents) > 0 {
-					for _, evt := range finalEvents {
-						eventType, _ := evt["type"].(string)
-						formatted, ferr := serialization.FormatAnthropicSSEData(eventType, evt)
-						if ferr != nil {
-							break
-						}
-						fmt.Fprint(w, formatted)
-					}
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
 				streamTerminated = true
 				log.Warn().
 					Str("request_id", requestID).
@@ -400,7 +475,6 @@ func handleAnthropicStreamingResponse(c *gin.Context, adapter types.ProviderAdap
 					Str("model_used", modelUsed).
 					Str("provider", providerID).
 					Str("error_type", errEvt.Error.Type).
-					Str("error_message", errEvt.Error.Message).
 					Bool("stream", true).
 					Int64("latency_ms", time.Since(startTime).Milliseconds()).
 					Msg("Anthropic stream ended with error")

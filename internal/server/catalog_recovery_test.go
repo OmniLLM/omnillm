@@ -48,7 +48,7 @@ func TestCatalogRefreshRestoresAllClientToolHistories(t *testing.T) {
 			if failed.StatusCode == http.StatusOK {
 				t.Fatal("degraded catalog unexpectedly routed missing model")
 			}
-			p.models = &types.ModelsResponse{Data: []types.Model{{ID: testcompat.Model}}}
+			p.models = &types.ModelsResponse{Data: []types.Model{{ID: fixture.Model}}}
 			refresh := postJSON(t, srv.URL+"/api/admin/providers/"+id+"/models/refresh", "", nil)
 			body := readBody(t, refresh)
 			if refresh.StatusCode != http.StatusOK {

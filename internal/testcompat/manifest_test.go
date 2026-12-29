@@ -1,6 +1,10 @@
 package testcompat
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func TestSemanticScenarioManifestCompleteness(t *testing.T) {
 	required := []string{
@@ -29,36 +33,47 @@ func TestSemanticScenarioManifestCompleteness(t *testing.T) {
 }
 
 func TestClientCacheFixtureCompleteness(t *testing.T) {
-	required := map[string]bool{
-		"claude-code":                        false,
-		"codex-cli":                          false,
-		"droid":                              false,
-		"github-copilot-cli-custom-provider": false,
+	required := map[string]string{
+		"claude-code":                        "/v1/messages",
+		"codex-cli":                          "/v1/responses",
+		"droid":                              "/v1/responses",
+		"github-copilot-cli-custom-provider": "/v1/chat/completions",
+		"opencode":                           "/v1/chat/completions",
+		"grok-build-cli":                     "/v1/chat/completions",
 	}
+	chatIDs := make(map[string]string)
 	for _, fixture := range ClientCacheFixtures() {
-		if _, ok := required[fixture.Name]; !ok {
-			t.Fatalf("unexpected coding-agent cache fixture %q", fixture.Name)
+		if want, ok := required[fixture.Name]; !ok || fixture.Endpoint != want {
+			t.Fatalf("unexpected or duplicate client/endpoint: %s %s", fixture.Name, fixture.Endpoint)
 		}
-		if required[fixture.Name] {
-			t.Fatalf("duplicate coding-agent cache fixture %q", fixture.Name)
+		delete(required, fixture.Name)
+		var request struct{ Model string }
+		if err := json.Unmarshal(fixture.Request, &request); err != nil || request.Model == "" || request.Model != fixture.Model {
+			t.Fatalf("%s: request model %q, want %q: %v", fixture.Name, request.Model, fixture.Model, err)
 		}
-		required[fixture.Name] = true
-		if fixture.Endpoint == "" || len(fixture.Request) == 0 {
-			t.Fatalf("incomplete coding-agent cache fixture %q", fixture.Name)
+		if fixture.Name == "claude-code" && !strings.HasPrefix(request.Model, "claude-") ||
+			fixture.Name == "codex-cli" && !strings.HasPrefix(request.Model, "gpt-") {
+			t.Errorf("%s: incompatible model family %q", fixture.Name, request.Model)
 		}
-		if got := len(fixture.Exchanges); got != MinimumSequentialToolCalls {
-			t.Fatalf("%s exchanges = %d, want %d", fixture.Name, got, MinimumSequentialToolCalls)
+		if got := len(fixture.Exchanges); got != 5 {
+			t.Fatalf("%s exchanges = %d, want 5", fixture.Name, got)
 		}
+		ids, results := make(map[string]bool), make(map[string]bool)
 		for index, exchange := range fixture.Exchanges {
-			if exchange.ID == "" || exchange.Name == "" || exchange.Result == "" {
-				t.Fatalf("%s exchange %d is incomplete: %#v", fixture.Name, index, exchange)
+			if exchange.ID == "" || exchange.Name == "" || exchange.Result == "" || ids[exchange.ID] || results[exchange.Result] {
+				t.Fatalf("%s exchange %d is incomplete or repeated", fixture.Name, index)
+			}
+			ids[exchange.ID], results[exchange.Result] = true, true
+			if fixture.Endpoint == "/v1/chat/completions" {
+				if other, ok := chatIDs[exchange.ID]; ok {
+					t.Fatalf("%s reused %s's Chat history", fixture.Name, other)
+				}
+				chatIDs[exchange.ID] = fixture.Name
 			}
 		}
 	}
-	for name, seen := range required {
-		if !seen {
-			t.Errorf("coding-agent cache fixture %q is missing", name)
-		}
+	for name := range required {
+		t.Errorf("coding-agent cache fixture %q is missing", name)
 	}
 }
 

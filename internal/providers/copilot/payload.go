@@ -47,14 +47,6 @@ func convertCanonicalToolChoiceToOpenAI(toolChoice interface{}, toolNameMapper *
 	}
 }
 
-func copilotModelUsesMaxCompletionTokens(model string) bool {
-	lower := strings.ToLower(model)
-	return strings.HasPrefix(lower, "o1") ||
-		strings.HasPrefix(lower, "o3") ||
-		strings.HasPrefix(lower, "o4") ||
-		shared.IsGPT5Family(model)
-}
-
 func (a *CopilotAdapter) convertCIFToOpenAI(request *cif.CanonicalRequest, toolNameMapper *copilotToolNameMapper) map[string]interface{} {
 	convertedMessages := a.convertCIFMessagesToOpenAI(request.Messages, toolNameMapper)
 	messages := make([]map[string]interface{}, 0, len(convertedMessages)+1)
@@ -72,21 +64,13 @@ func (a *CopilotAdapter) convertCIFToOpenAI(request *cif.CanonicalRequest, toolN
 	}
 
 	if request.Temperature != nil {
-		if !shared.IsReasoningModel(payload["model"].(string)) {
-			payload["temperature"] = *request.Temperature
-		}
+		payload["temperature"] = *request.Temperature
 	}
 	if request.TopP != nil {
-		if !shared.IsReasoningModel(payload["model"].(string)) {
-			payload["top_p"] = *request.TopP
-		}
+		payload["top_p"] = *request.TopP
 	}
 	if request.MaxTokens != nil {
-		if copilotModelUsesMaxCompletionTokens(payload["model"].(string)) {
-			payload["max_completion_tokens"] = *request.MaxTokens
-		} else {
-			payload["max_tokens"] = *request.MaxTokens
-		}
+		payload["max_tokens"] = *request.MaxTokens
 	}
 	if len(request.Stop) > 0 {
 		payload["stop"] = request.Stop
@@ -96,7 +80,9 @@ func (a *CopilotAdapter) convertCIFToOpenAI(request *cif.CanonicalRequest, toolN
 	}
 
 	if len(request.Tools) > 0 {
-		payload["parallel_tool_calls"] = true
+		if a.profile.parallelTools {
+			payload["parallel_tool_calls"] = true
+		}
 		var tools []map[string]interface{}
 		for _, tool := range request.Tools {
 			openaiTool := map[string]interface{}{
@@ -115,19 +101,8 @@ func (a *CopilotAdapter) convertCIFToOpenAI(request *cif.CanonicalRequest, toolN
 	}
 
 	if request.ToolChoice != nil {
-		model := payload["model"].(string)
-		// Reasoning models (o1, o3, gpt-5 family) reject tool_choice with
-		// specific function names. Only pass through simple string choices
-		// like "auto" / "required" / "none" for them.
 		if toolChoice := convertCanonicalToolChoiceToOpenAI(request.ToolChoice, toolNameMapper); toolChoice != nil {
-			if shared.IsReasoningModel(model) {
-				if _, isString := toolChoice.(string); isString {
-					payload["tool_choice"] = toolChoice
-				}
-				// else: drop non-string tool_choice for reasoning models
-			} else {
-				payload["tool_choice"] = toolChoice
-			}
+			payload["tool_choice"] = toolChoice
 		}
 	}
 

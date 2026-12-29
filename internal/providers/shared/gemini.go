@@ -1,6 +1,9 @@
 package shared
 
-import "omnillm/internal/cif"
+import (
+	"omnillm/internal/cif"
+	"omnillm/internal/providers/shared/gemini"
+)
 
 // CIFMessagesToGemini converts CIF messages to the Google Gemini contents format.
 func CIFMessagesToGemini(messages []cif.CIFMessage) []map[string]interface{} {
@@ -24,7 +27,7 @@ func CIFMessagesToGemini(messages []cif.CIFMessage) []map[string]interface{} {
 					}
 					response := map[string]interface{}{
 						"name":     name,
-						"response": map[string]interface{}{"output": p.Content},
+						"response": gemini.FunctionResponse(p),
 					}
 					if p.ToolCallID != "" {
 						response["id"] = p.ToolCallID

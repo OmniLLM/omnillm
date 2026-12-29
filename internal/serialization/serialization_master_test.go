@@ -8,6 +8,44 @@ import (
 	"omnillm/internal/cif"
 )
 
+func TestAnthropicThinkingSignature(t *testing.T) {
+	sig := "signed"
+	part := cif.CIFThinkingPart{Type: "thinking", Signature: &sig}
+	resp, err := SerializeToAnthropic(&cif.CanonicalResponse{Content: []cif.CIFContentPart{part}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(resp.Content)
+	if err != nil || !strings.Contains(string(data), `"thinking":""`) {
+		t.Errorf("missing thinking field: %s (%v)", data, err)
+	}
+	for _, suppressed := range []bool{false, true} {
+		state := CreateAnthropicStreamState()
+		state.SuppressThinkingBlocks = suppressed
+		_, err := ConvertCIFEventToAnthropicSSE(cif.CIFContentDelta{Index: 7, ContentBlock: cif.CIFThinkingPart{Type: "thinking"}}, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, err := ConvertCIFEventToAnthropicSSE(cif.CIFContentDelta{Index: 7, ContentBlock: part}, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if suppressed {
+			if len(events) != 0 {
+				t.Fatal("suppressed signature leaked")
+			}
+			continue
+		}
+		if len(events) != 1 || events[0]["index"] != 0 || events[0]["type"] != "content_block_delta" {
+			t.Fatalf("signature events: %v", events)
+		}
+		delta := events[0]["delta"].(map[string]any)
+		if delta["type"] != "signature_delta" || delta["signature"] != sig {
+			t.Fatalf("delta: %v", delta)
+		}
+	}
+}
+
 func TestSerializeToAnthropic_PreservesThinkingBlocks(t *testing.T) {
 	signature := "thinking_sig_123"
 	resp := &cif.CanonicalResponse{
@@ -37,7 +75,7 @@ func TestSerializeToAnthropic_PreservesThinkingBlocks(t *testing.T) {
 	if out.Content[0].Type != "thinking" {
 		t.Fatalf("expected thinking block, got %q", out.Content[0].Type)
 	}
-	if out.Content[0].Thinking != "Let me calculate this carefully." {
+	if out.Content[0].Thinking == nil || *out.Content[0].Thinking != "Let me calculate this carefully." {
 		t.Fatalf("unexpected thinking payload: %#v", out.Content[0])
 	}
 	if out.Content[0].Signature == nil || *out.Content[0].Signature != signature {

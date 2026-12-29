@@ -62,7 +62,7 @@ The gateway SHALL apply an optional post-authentication proxy concurrency limit 
 - **THEN** the slot is released before recovery completes
 
 ### Requirement: Dialect-specific streaming
-The gateway SHALL stream server-sent events in the vocabulary of the requested API dialect and SHALL flush events as produced.
+The gateway SHALL stream server-sent events in the vocabulary of the requested API dialect and SHALL flush events as produced. For a connected caller a Chat Completions upstream failure after output begins MUST produce one in-band failure, never a successful terminal event, a retry, or an exact-response cache entry.
 
 #### Scenario: OpenAI completion
 - **WHEN** an OpenAI stream completes
@@ -75,6 +75,14 @@ The gateway SHALL stream server-sent events in the vocabulary of the requested A
 #### Scenario: Mid-stream error
 - **WHEN** upstream failure occurs after response headers are committed
 - **THEN** an in-band dialect error event is emitted instead of changing HTTP status
+
+#### Scenario: Chat upstream failure through multiple dialects
+- **WHEN** a Chat Completions provider sends an error or truncates an answer after output has started
+- **THEN** Chat Completions emits an error object without `[DONE]`, Messages emits `error` without `message_stop`, Responses emits `response.failed` without `response.completed`, and Gemini emits an error without a successful finish reason
+
+#### Scenario: Partial answer cannot be replayed
+- **WHEN** a caller repeats an otherwise cacheable request after an upstream stream failed with partial content
+- **THEN** the failed stream has not populated the response cache and the new request can execute upstream
 
 ### Requirement: Structured errors
 The gateway SHALL return stable JSON error envelopes with human-readable messages, machine-readable types, and status codes reflecting client format, authentication, overload, or upstream failure.
@@ -481,3 +489,66 @@ The gateway SHALL honor a provider error's explicit non-streaming fallback eligi
 #### Scenario: Existing fallback remains available
 - **WHEN** an error has no explicit fallback restriction or an Antigravity HTTP 5xx retains existing fallback eligibility
 - **THEN** the gateway applies its existing cancellation, request-policy, authentication, and fallback rules
+
+### Requirement: Native Copilot Messages request fidelity
+For validated Messages input routed to Copilot Messages, the gateway SHALL preserve compatible body fields, `anthropic-version` and `anthropic-beta` values without bypassing gateway validation, model resolution, or provider policy. It MUST NOT forward inbound credentials, arbitrary headers or native request data to another protocol.
+
+#### Scenario: Native request
+- **WHEN** a valid Messages request includes ordered content blocks, additional compatible fields and multiple beta values
+- **THEN** Copilot receives the original body when unchanged, or only required model and policy adjustments, with the version and beta values intact and Copilot's own authentication
+
+#### Scenario: Incompatible protocol or provider
+- **WHEN** another candidate handles the same request outside the Copilot Messages path
+- **THEN** it receives its normal canonical translation without Copilot-specific raw input or forwarded headers
+
+#### Scenario: Unrepresented request semantics
+- **WHEN** native request fields or protocol options affect generation but the canonical cache key cannot distinguish them
+- **THEN** the gateway bypasses exact-cache lookup and storage rather than replaying an incompatible response
+
+### Requirement: Gemini CLI generation routes
+The gateway SHALL accept POST requests at `/v1beta/models/{model}:generateContent` for JSON and `/v1beta/models/{model}:streamGenerateContent?alt=sse` for SSE. The path model MUST use normal generation resolution, including native identifiers, provider qualifiers, virtual models and failover, without forcing a Google provider or inferring a protocol from a model name.
+
+#### Scenario: Native CLI stream
+- **WHEN** Gemini CLI requests streaming generation for an available model
+- **THEN** the gateway flushes Gemini `data:` JSON events with one successful finish reason, no `[DONE]` sentinel and no duplicate final content
+
+#### Scenario: Provider-qualified model
+- **WHEN** the requested path contains a provider qualifier and a slash-containing model ID
+- **THEN** the same full-ID-first lookup and qualifier fallback as other generation routes applies, and the model's provider selects its upstream protocol
+
+#### Scenario: JSON with an eligible cached response
+- **WHEN** a JSON generation request matches a complete cached canonical generation
+- **THEN** the gateway returns Gemini JSON with the same candidate parts and finish reason without another provider call
+
+### Requirement: Gemini gateway safeguards
+Gemini requests SHALL use existing proxy authentication, concurrency, body limits, cancellation, cache policy, usage accounting and payload-free diagnostics. The gateway MUST NOT forward client credentials to providers.
+
+#### Scenario: Gateway authentication
+- **WHEN** a protected Gemini request supplies only a query key or no credentials
+- **THEN** the gateway returns HTTP 401 before dispatch, while a valid gateway bearer token permits the request
+
+#### Scenario: Invalid input
+- **WHEN** a recognized generation action receives malformed JSON, missing contents or an oversized body
+- **THEN** the gateway returns a structured error with HTTP 400 for invalid input or 413 for excess size without provider execution
+
+#### Scenario: Stream interrupted
+- **WHEN** an upstream fails after stream output begins
+- **THEN** the gateway emits a terminal in-band error without retry, failover or a successful finish reason
+
+#### Scenario: Client disconnect
+- **WHEN** the client cancels during generation
+- **THEN** upstream work is cancelled and no further candidate is started
+
+### Requirement: Messages signature fidelity
+Anthropic Messages output SHALL preserve thinking signatures on visible blocks and SHALL retain an explicit thinking string for signed blocks even when empty.
+
+#### Scenario: Streamed thinking ends with a signature
+- **WHEN** an opted-in client receives a signed thinking block
+- **THEN** its signature delta reaches the corresponding block before that block closes
+
+### Requirement: Copilot Messages validation status
+The gateway SHALL map a terminal native Copilot Messages HTTP 400 invalid_request_error to a sanitized HTTP 400 invalid_request_error without replaying the stream as non-streaming.
+
+#### Scenario: Invalid conversation history
+- **WHEN** the native Messages provider rejects a request with a structured invalid_request_error before streaming
+- **THEN** the client receives HTTP 400 with no raw upstream payload and no transient failure indication

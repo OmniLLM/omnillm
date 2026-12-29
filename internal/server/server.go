@@ -371,6 +371,9 @@ func buildRouter(port int, apiKey string, chatOptions routes.ChatCompletionOptio
 	routes.SetupResponseRoutes(v1)
 	routes.SetupSystemOneRoutes(v1)
 
+	v1beta := r.Group("/v1beta", auth.middleware(), proxyLimiter.Middleware())
+	routes.SetupGeminiRoutes(v1beta, chatOptions)
+
 	// Admin routes
 	adminPublic := r.Group("/api/admin")
 	adminPublic.GET("/info", routes.MakePublicInfoHandler(port))

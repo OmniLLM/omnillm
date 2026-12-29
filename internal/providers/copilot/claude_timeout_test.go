@@ -17,7 +17,8 @@ func TestChatCompletionsClientUsesClaudeHeaderBudget(t *testing.T) {
 	provider := NewGitHubCopilotProvider("github-copilot-test", "")
 	adapter := provider.GetAdapter().(*CopilotAdapter)
 
-	client, budget := adapter.chatCompletionsClient("owner/claude-opus-5", true)
+	adapter.profile.messages = true
+	client, budget := adapter.generationClient(true)
 	if client != copilotClaudeClient {
 		t.Fatal("Claude model did not select dedicated header client")
 	}
@@ -40,7 +41,8 @@ func TestChatCompletionsClientBoundsNonStreamingClaudeBody(t *testing.T) {
 	provider := NewGitHubCopilotProvider("github-copilot-test", "")
 	adapter := provider.GetAdapter().(*CopilotAdapter)
 
-	client, budget := adapter.chatCompletionsClient("owner/claude-opus-5", false)
+	adapter.profile.messages = true
+	client, budget := adapter.generationClient(false)
 	if client != copilotClaudeBoundedClient {
 		t.Fatal("non-streaming Claude model did not select bounded client")
 	}
@@ -53,7 +55,7 @@ func TestChatCompletionsClientPreservesOrdinaryBudget(t *testing.T) {
 	provider := NewGitHubCopilotProvider("github-copilot-test", "")
 	adapter := provider.GetAdapter().(*CopilotAdapter)
 
-	client, budget := adapter.chatCompletionsClient("gpt-4o", false)
+	client, budget := adapter.generationClient(false)
 	if client != copilotHTTPClient {
 		t.Fatal("ordinary model did not select the ordinary Copilot client")
 	}
@@ -69,7 +71,7 @@ func TestChatCompletionsStreamClientPreservesUnboundedBody(t *testing.T) {
 	provider := NewGitHubCopilotProvider("github-copilot-test", "")
 	adapter := provider.GetAdapter().(*CopilotAdapter)
 
-	client, budget := adapter.chatCompletionsClient("gpt-4o", true)
+	client, budget := adapter.generationClient(true)
 	if client != copilotChatStreamClient {
 		t.Fatal("ordinary streaming model did not select the header-only timeout client")
 	}

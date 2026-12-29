@@ -18,9 +18,7 @@ import (
 func (p *GitHubCopilotProvider) SetupAuth(options *types.AuthOptions) error {
 	// If a GitHub token is provided directly, use it
 	if options != nil && options.GithubToken != "" {
-		p.mu.Lock()
-		p.githubToken = options.GithubToken
-		p.mu.Unlock()
+		p.SetGitHubToken(options.GithubToken)
 		// Exchange GitHub OAuth token for Copilot token
 		if err := p.RefreshToken(); err != nil {
 			log.Warn().Err(err).Str("provider", p.instanceID).Msg("Failed to get initial Copilot token from GitHub OAuth")
@@ -79,9 +77,7 @@ func (p *GitHubCopilotProvider) PollAndCompleteDeviceCodeFlowContext(ctx context
 		return err
 	}
 
-	p.mu.Lock()
-	p.githubToken = accessToken
-	p.mu.Unlock()
+	p.SetGitHubToken(accessToken)
 	log.Info().Str("provider", p.instanceID).Msg("GitHub access token received")
 
 	// Get user info to update the provider name
@@ -156,7 +152,7 @@ func (p *GitHubCopilotProvider) commitRecovery(candidate *GitHubCopilotProvider,
 	p.generation++
 	p.githubToken, p.token, p.expiresAt, p.baseURL = candidate.githubToken, candidate.token, candidate.expiresAt, candidate.baseURL
 	p.rejected, p.accountID, p.login = false, candidate.accountID, candidate.login
-	p.publishShapeCache(nil)
+	p.shapeCache = nil
 	catalogstate.Refresh(p.instanceID)
 	return nil
 }

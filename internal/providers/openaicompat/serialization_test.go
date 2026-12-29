@@ -213,6 +213,57 @@ func TestParseSSEPreservesTrailingCacheUsage(t *testing.T) {
 	}
 }
 
+func TestParseSSETermination(t *testing.T) {
+	const first = `data: {"id":"chat_1","choices":[{"delta":{"content":"A"}}]}` + "\n\n"
+	const last = `data: {"choices":[{"delta":{"content":"B"},"finish_reason":"stop"}]}` + "\n\n"
+	const failure = `data: {"error":{"type":"server_error","message":"provider failed"}}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, stream, text string
+		failed             bool
+	}{
+		{"combined final choice", first + last + done, "AB", false},
+		{"clean EOF after finish", first + last, "AB", false},
+		{"sentinel without finish", first + done, "A", false},
+		{"unexpected EOF", first, "A", true},
+		{"error before content", failure + done, "", true},
+		{"error after content", first + failure + done, "A", true},
+		{"error after finish", first + last + failure + done, "AB", true},
+		{"non-object error", first + "data:{\"error\":\"unavailable\"}\n\n" + done, "A", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan cif.CIFStreamEvent)
+			go ParseSSE(t.Context(), io.NopCloser(strings.NewReader(tc.stream)), events)
+			var text string
+			var terminal cif.CIFStreamEvent
+			for event := range events {
+				if terminal != nil {
+					t.Fatalf("unexpected %T after %T", event, terminal)
+				}
+				switch e := event.(type) {
+				case cif.CIFContentDelta:
+					if d, ok := e.Delta.(cif.TextDelta); ok {
+						text += d.Text
+					}
+				case cif.CIFStreamEnd, cif.CIFStreamError:
+					terminal = event
+				}
+			}
+			if text != tc.text {
+				t.Errorf("text = %q, want %q", text, tc.text)
+			}
+			if tc.failed {
+				err, ok := terminal.(cif.CIFStreamError)
+				if !ok || err.Error.Message == "" || (strings.Contains(tc.stream, failure) && err.Error.Type != "server_error") {
+					t.Fatalf("want stream error, got %#v", terminal)
+				}
+			} else if end, ok := terminal.(cif.CIFStreamEnd); !ok || end.StopReason != cif.StopReasonEndTurn {
+				t.Fatalf("want ordinary end, got %#v", terminal)
+			}
+		})
+	}
+}
+
 func TestExecute_ReturnsAPIErrorDetails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad upstream", http.StatusBadGateway)

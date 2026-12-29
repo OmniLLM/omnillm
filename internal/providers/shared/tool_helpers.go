@@ -5,6 +5,14 @@ import (
 	"strings"
 )
 
+// Responses accepts strings and content lists, not Gemini response objects.
+func ResponsesToolOutput(raw any, fallback string) any {
+	if _, object := raw.(map[string]any); raw == nil || object {
+		return fallback
+	}
+	return raw
+}
+
 // NormalizeToolArguments converts arbitrary raw tool args to map[string]interface{}.
 func NormalizeToolArguments(raw interface{}) map[string]interface{} {
 	switch value := raw.(type) {

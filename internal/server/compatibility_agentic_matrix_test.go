@@ -88,7 +88,7 @@ func TestCompatibilityClientCacheReplayMatrix(t *testing.T) {
 
 	upstreamCalls := 0
 	var expectedExchanges []testcompat.ToolExchange
-	registerStubProvider(t, testcompat.Model, func(_ context.Context, request *cif.CanonicalRequest) (*cif.CanonicalResponse, error) {
+	execute := func(_ context.Context, request *cif.CanonicalRequest) (*cif.CanonicalResponse, error) {
 		upstreamCalls++
 		assertCompatibilityExchanges(t, request.Messages, expectedExchanges)
 		return &cif.CanonicalResponse{
@@ -97,12 +97,13 @@ func TestCompatibilityClientCacheReplayMatrix(t *testing.T) {
 			Content:    []cif.CIFContentPart{cif.CIFTextPart{Type: "text", Text: testcompat.FinalAnswer}},
 			StopReason: cif.StopReasonEndTurn,
 		}, nil
-	}, nil)
+	}
 	srv := newTestServer(t)
 	defer srv.Close()
 
 	for _, fixture := range testcompat.ClientCacheFixtures() {
 		t.Run(fixture.Name, func(t *testing.T) {
+			registerStubProvider(t, fixture.Model, execute, nil)
 			expectedExchanges = fixture.Exchanges
 			before := upstreamCalls
 			for requestNumber, wantCache := range []string{"miss", "hit"} {
@@ -114,9 +115,7 @@ func TestCompatibilityClientCacheReplayMatrix(t *testing.T) {
 				if got := response.Header.Get("X-OmniLLM-Cache"); got != wantCache {
 					t.Fatalf("request %d cache = %q, want %q", requestNumber+1, got, wantCache)
 				}
-				if !strings.Contains(body, testcompat.FinalAnswer) {
-					t.Fatalf("request %d terminal continuation missing: %s", requestNumber+1, body)
-				}
+				assertEndpointResponseText(t, fixture.Endpoint, body, testcompat.FinalAnswer)
 				assertNoCompatibilityToolCall(t, fixture.Endpoint, body)
 			}
 			if got := upstreamCalls - before; got != 1 {

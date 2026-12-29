@@ -102,19 +102,27 @@ The deterministic compatibility suite SHALL include a sanitized Droid-style Resp
 - **THEN** their canonical messages, arguments, ordering, and call-result relationships remain unchanged
 
 ### Requirement: Coding-agent client tool-loop verification
-Changes affecting ingestion, canonical tool calls or results, provider transforms, response streaming, or prompt-cache controls SHALL retain deterministic multi-turn tool-loop coverage for Claude Code, Codex CLI, Droid, and GitHub Copilot CLI custom-provider client shapes and SHALL run bounded live client smoke tests when the corresponding local client and model configuration are available. When an affected client shape supports structured function-result content, verification SHALL include a standards-compliant non-string output continuation in addition to the ordinary string-result loop.
+Changes affecting ingestion, canonical tool calls or results, provider transforms, response streaming, or prompt-cache controls SHALL retain deterministic multi-turn tool-loop coverage for Claude Code, Codex CLI, Droid, GitHub Copilot CLI custom-provider mode, OpenCode and Grok Build CLI. They SHALL run bounded live client smoke tests when the corresponding local client and compatible model configuration are available. Verification MUST use only Claude models for Claude Code and only GPT models for Codex CLI. When an affected client shape supports structured function-result content, verification SHALL include a standards-compliant non-string output continuation in addition to the ordinary string-result loop.
 
 #### Scenario: Deterministic client-shape coverage
-- **WHEN** a prompt-cache or tool-call compatibility change is verified
-- **THEN** automated tests exercise the affected Anthropic, Chat Completions, and Responses request shapes with at least five sequential calls, five correctly associated results, preserved cache semantics, and a terminal continuation without a sixth call
+- **WHEN** a prompt-cache, streaming or tool-call compatibility change is verified
+- **THEN** automated tests exercise all six client histories across the affected Anthropic, Chat Completions and Responses shapes with five sequential calls, five correctly associated results, preserved cache semantics and a terminal continuation without a sixth call
+
+#### Scenario: OpenCode and Grok Build custom endpoints
+- **WHEN** the compatibility suite runs OpenCode and Grok Build CLI in OpenAI-compatible Chat Completions mode
+- **THEN** each named case exercises its tool definitions, distinct call IDs, argument and result history through the gateway and verifies terminal text
 
 #### Scenario: Deterministic structured function output
 - **WHEN** Responses function-result ingestion or replay is verified
 - **THEN** automated tests exercise string, empty, text-list, mixed multimodal-list, and malformed-list outputs through ingestion, canonical preservation, native Responses replay, textual provider fallback, and route dispatch
 
 #### Scenario: Configured local clients
-- **WHEN** Claude Code, Codex CLI, Droid, or GitHub Copilot CLI custom provider and a local OmniLLM model route are available
+- **WHEN** any of the six clients and a compatible local OmniLLM model route are available
 - **THEN** verification runs a bounded live smoke on an isolated fresh-port gateway that performs at least five sequential native tool calls, observes each result before issuing the next call, reaches a terminal assistant response, and exits successfully
+
+#### Scenario: Required model family is unavailable
+- **WHEN** Claude Code has no verified Claude route or Codex CLI has no verified GPT route
+- **THEN** verification records the unavailable family as a skip and does not substitute another model
 
 #### Scenario: Configured structured-output client
 - **WHEN** a locally available coding client can deterministically emit a standards-compliant structured `function_call_output`
@@ -264,3 +272,29 @@ five-turn coding-agent client-shape regression coverage.
 #### Scenario: Existing coding-agent coverage
 - **WHEN** shared routing or ingestion changes for TypeSafe are verified
 - **THEN** deterministic five-turn Claude Code, Codex CLI, Droid, and GitHub Copilot CLI client-shape checks pass, and corresponding bounded live checks run when prerequisites are available or record concrete skip reasons
+
+### Requirement: Gemini CLI compatibility evidence
+Deterministic compatibility coverage SHALL exercise Gemini generation through the gateway in JSON and SSE modes, including native function continuations. Real-client results MUST distinguish simulated upstreams from live inference.
+
+#### Scenario: Five native tool cycles
+- **WHEN** a Gemini fixture runs against a compatible provider
+- **THEN** five distinct native calls each receive their corresponding result before the next call, followed by one final text response without a sixth call
+
+#### Scenario: Copilot protocol independence
+- **WHEN** synthetic Copilot catalogs advertise Messages, Responses or Chat Completions independently for an opaque model
+- **THEN** the gateway uses the advertised HTTP protocol and returns Gemini-shaped content to the caller in every case
+
+#### Scenario: Real client evidence
+- **WHEN** CLI verification is reported
+- **THEN** it identifies the inbound route, upstream type, call and result counts, terminal continuation and exit status, or a concrete reason for each skipped client
+
+### Requirement: Auditable client verification
+CI SHALL check the six-client deterministic matrix and validate sanitized client verification records for affected changes. It MUST distinguish real inference from synthetic fixtures and real clients using a simulated provider. It MUST NOT require credentials for ordinary CI runs.
+
+#### Scenario: Invalid evidence
+- **WHEN** a required client is missing, a reported pass uses an incompatible model family or incomplete loop, or a skip has no concrete reason
+- **THEN** verification fails and identifies the client and invalid condition
+
+#### Scenario: Live evidence
+- **WHEN** verification reports a successful live client run
+- **THEN** the record identifies the client, model, route, execution mode, ordered call and observed result counts, terminal continuation and successful exit without credentials, prompts or tool payloads

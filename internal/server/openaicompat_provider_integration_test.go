@@ -8,6 +8,7 @@ import (
 	"omnillm/internal/database"
 	"omnillm/internal/providers/openaicompatprovider"
 	"omnillm/internal/registry"
+	"omnillm/internal/testcompat"
 	"strings"
 	"sync"
 	"testing"
@@ -231,6 +232,55 @@ func registerOpenAICompatibleProviderWithFormat(t *testing.T, upstreamBaseURL, a
 func registerOpenAICompatibleProvider(t *testing.T, upstreamBaseURL, apiKey, modelID string) string {
 	t.Helper()
 	return registerOpenAICompatibleProviderWithFormat(t, upstreamBaseURL, apiKey, modelID, "")
+}
+
+func TestOpenAICompatibleChatFinalChoice(t *testing.T) {
+	call := testcompat.AgenticScenario().Exchanges[0]
+	for _, tc := range []struct {
+		name, delta, reason string
+		tool                *testcompat.ToolExchange
+	}{
+		{"text", fmt.Sprintf(`{"content":%q}`, testcompat.FinalAnswer), "stop", nil},
+		{"tool", fmt.Sprintf(`{"tool_calls":[{"index":0,"id":%q,"function":{"name":%q,"arguments":%q}}]}`, call.ID, call.Name, mustMarshalJSON(t, call.Arguments)), "tool_calls", &call},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "compat-final-" + tc.name
+			separate := copilotWireReply(t, model, copilotChat, true, tc.tool)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					fmt.Fprintf(w, `{"data":[{"id":%q}]}`, model)
+					return
+				}
+				if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Accept") != "text/event-stream" {
+					t.Errorf("unexpected upstream request: %s", r.URL.Path)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				var payload struct {
+					Messages []struct{ Content string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || len(payload.Messages) != 1 {
+					t.Errorf("invalid request: %v", err)
+					return
+				}
+				if payload.Messages[0].Content == "separate" {
+					fmt.Fprint(w, separate)
+					return
+				}
+				fmt.Fprintf(w, `data: {"id":"chat_1","model":%q,"choices":[{"delta":%s,"finish_reason":%q}]}`+"\n\ndata: [DONE]\n\n", model, tc.delta, tc.reason)
+			}))
+			defer upstream.Close()
+			registerOpenAICompatibleProvider(t, upstream.URL+"/v1", "synthetic", model)
+			srv := newTestServer(t)
+			defer srv.Close()
+			for _, prompt := range []string{"separate", "combined"} {
+				request := fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":%q}]}`, model, prompt)
+				resp := postJSON(t, srv.URL+"/v1/chat/completions", request, nil)
+				assertCopilotTurn(t, "/v1/chat/completions", readBody(t, resp), true, tc.tool)
+			}
+		})
+	}
 }
 
 func TestOpenAICompatibleStructuredResponsesContinuation(t *testing.T) {

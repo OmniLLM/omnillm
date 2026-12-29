@@ -149,8 +149,9 @@ func resolveProvidersForOperation(providers []types.Provider, requestedModel, no
 	// the model-list check entirely. The /models API may be unavailable or may not
 	// list the model (e.g. DeepSeek stripped from the Alibaba hardcoded fallback when
 	// /models returns 401), but the provider can still serve the model. Synthesise a
-	// passthrough entry so the request proceeds.
-	if providerID != "" && len(activeProviders) == 1 {
+	// passthrough entry so the request proceeds. Copilot still needs discovery
+	// on pinned routes because the catalog supplies its wire protocol.
+	if providerID != "" && len(activeProviders) == 1 && activeProviders[0].GetID() != string(types.ProviderGitHubCopilot) {
 		provider := activeProviders[0]
 		pinned := types.Model{
 			ID:       requestedModel,
@@ -198,7 +199,7 @@ func resolveProvidersForOperation(providers []types.Provider, requestedModel, no
 	for _, provider := range activeProviders {
 		providerModels := modelsByProvider[provider.GetInstanceID()]
 		for _, model := range providerModels {
-			if model.ID != requestedModel && model.ID != normalizedModel {
+			if model.ID != requestedModel && (provider.GetID() == string(types.ProviderGitHubCopilot) || model.ID != normalizedModel) {
 				continue
 			}
 			if provider.GetID() == string(types.ProviderAlibaba) && len(selectedModes) > 0 {

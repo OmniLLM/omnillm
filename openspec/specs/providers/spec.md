@@ -139,8 +139,12 @@ Provider adapters SHALL preserve gateway contracts while applying verified provi
 - **THEN** OpenAI-compatible serialization emits empty-string content with the tool calls
 
 #### Scenario: Copilot GPT-5 family
-- **WHEN** Copilot receives `gpt-5-mini`
-- **THEN** it uses chat completions, while other GPT-5-family models may use Responses unless chat shape is forced
+- **WHEN** a model name matches a former family-based routing exception
+- **THEN** the same advertised endpoint and request compatibility rules apply as for any other model, without forcing Chat
+
+#### Scenario: Copilot protocol-specific fields
+- **WHEN** Copilot receives a request with a maximum output length
+- **THEN** the adapter selects the limit field by protocol and verified capabilities, never by model name, and uses `max_output_tokens` for Responses
 
 #### Scenario: Copilot tool-call stream
 - **WHEN** Copilot interleaves indexed tool-call arguments or supplies first-chunk arguments
@@ -149,21 +153,6 @@ Provider adapters SHALL preserve gateway contracts while applying verified provi
 #### Scenario: User identifier cap
 - **WHEN** an OpenAI-compatible user identifier is oversized, including after extras merge
 - **THEN** it is trimmed and capped before the upstream request
-
-### Requirement: Copilot Claude response-header budget
-GitHub Copilot Claude chat-completions requests SHALL use a dedicated configurable response-header timeout budget that is longer than the ordinary Copilot request budget, while model listing, embeddings, and non-Claude chat-completions SHALL retain the ordinary budget. Streaming response bodies SHALL remain unbounded after response headers arrive.
-
-#### Scenario: Slow Claude response headers
-- **WHEN** a Copilot Claude chat-completions request takes longer than the ordinary request budget but returns headers within the Claude budget
-- **THEN** the request continues rather than failing at the ordinary timeout boundary
-
-#### Scenario: Ordinary Copilot request
-- **WHEN** a non-Claude chat-completions, model-list, or embeddings request is made
-- **THEN** it uses the ordinary Copilot request timeout
-
-#### Scenario: Claude budget exhausted
-- **WHEN** a Copilot Claude request does not return headers within its configured budget
-- **THEN** the attempt fails once and provider dispatch may proceed to its next candidate without an automatic duplicate request
 
 ### Requirement: Copilot timeout diagnostics
 A Copilot upstream timeout SHALL emit one structured warning containing the provider instance, request identifier when available, canonical model, upstream endpoint, configured timeout budget, and elapsed duration, without including credentials or request content.
@@ -245,15 +234,19 @@ OpenAI and Antigravity OAuth authorization-code flows SHALL preserve their provi
 - **THEN** each provider preserves its existing request parameters, response handling, and refresh-token retention behavior
 
 ### Requirement: Concurrent Copilot shape metadata
-GitHub Copilot model-shape metadata SHALL support concurrent model-list refresh and request-shape lookup without data races, map mutation hazards, or partially published metadata.
+GitHub Copilot SHALL publish complete, account-local snapshots of advertised endpoints and capabilities atomically. It MUST NOT use model names, families, or built-in model lists to replace missing discovery data.
 
 #### Scenario: Model discovery overlaps request routing
 - **WHEN** a successful Copilot model-list refresh publishes shape metadata while requests concurrently select an upstream API shape
 - **THEN** each request observes either the previous complete snapshot or the new complete snapshot and shape selection remains valid
 
 #### Scenario: Shape metadata is unavailable
-- **WHEN** no complete shape snapshot has been published for a model
-- **THEN** the existing model-family fallback determines the request shape
+- **WHEN** the existing bounded discovery process cannot establish usable endpoints for the requested model
+- **THEN** the candidate returns a capability error without a generation request or a fabricated model
+
+#### Scenario: Discovery fails after success
+- **WHEN** a temporary refresh fails
+- **THEN** only a still-eligible last-good snapshot for the same account may be reused under existing freshness and authentication rules
 
 ### Requirement: Copilot Responses custom-tool fidelity
 The Copilot Responses adapter SHALL preserve native custom tool definitions, call history, results, provider output, raw input streaming, names, ordering, and call identifiers without coercing custom tools to function calls.
@@ -633,3 +626,90 @@ Copilot SHALL distinguish rejection of the current GitHub credential from ordina
 #### Scenario: Recovery supersedes an old failure
 - **WHEN** new credentials are validated and committed and a previous renewal later fails
 - **THEN** the old result cannot restore the rejection state or replace the new credentials
+
+### Requirement: Copilot capability-based response-header budget
+Copilot Messages calls and Chat Completions calls for Messages-capable models SHALL use the existing extended configurable header budget. Streaming bodies SHALL have no total timeout after headers. Other Chat calls, discovery, embeddings and Responses SHALL retain their respective budgets.
+
+#### Scenario: Slow response headers
+- **WHEN** a Messages-capable model responds after the ordinary timeout but within the extended budget
+- **THEN** the request continues even if its identifier is unfamiliar
+
+#### Scenario: Extended budget exhausted
+- **WHEN** the extended header timeout expires
+- **THEN** the attempt fails once and dispatch may proceed to the next eligible candidate without duplicating the request
+
+#### Scenario: Ordinary Chat endpoint
+- **WHEN** a model only advertises Chat Completions
+- **THEN** it uses the ordinary Chat budget regardless of its name
+
+### Requirement: Copilot HTTP protocol negotiation
+For streaming and non-streaming generation Copilot SHALL select the first compatible HTTP endpoint in the order `/v1/messages`, `/responses`, `/chat/completions` from the resolved model's `supported_endpoints`. Copilot MUST NOT use name-based exceptions for payloads, buffering or endpoint choice, or treat WebSocket or arbitrary URLs as supported HTTP paths.
+
+#### Scenario: Native and compatibility formats coexist
+- **WHEN** an unfamiliar model advertises Messages and Chat, or Responses and Chat, in either order
+- **THEN** an ordinary generation request uses Messages or Responses respectively, not Chat
+
+#### Scenario: Native tool semantics
+- **WHEN** a request needs native Responses custom tools and Responses is advertised alongside Messages
+- **THEN** the adapter chooses Responses and preserves native calls and results
+
+#### Scenario: Only Chat is supported
+- **WHEN** a catalog entry declares only `/chat/completions`
+- **THEN** all supported gateway inputs use Chat with `messages`, never a vendor endpoint inferred from the identifier
+
+#### Scenario: No executable HTTP protocol
+- **WHEN** the advertised list is absent, empty, WebSocket-only, unknown, or incompatible with required request semantics
+- **THEN** the candidate fails explicitly without sending generation traffic
+
+#### Scenario: Messages tool continuation
+- **WHEN** any gateway dialect uses a Messages-only upstream for a tool conversation
+- **THEN** the adapter preserves system instructions, ordered `tool_use` and `tool_result` blocks, identifiers, usage and stop reasons and returns the requested dialect with one terminal result
+
+### Requirement: Chat Completions final delta fidelity
+Adapters consuming OpenAI-compatible Chat Completions streams SHALL process a choice's supported deltas exactly once before applying its non-empty `finish_reason`. They SHALL retain reported usage, including a trailing usage-only chunk.
+
+#### Scenario: Final text and finish reason share a choice
+- **WHEN** a choice emits `A` and the next emits `B` with `finish_reason: stop`
+- **THEN** the ordered text is `AB` before the single normal completion
+
+#### Scenario: Final chunk supplies a tool call or its remaining arguments
+- **WHEN** a terminating choice announces a tool call or finishes an earlier indexed call
+- **THEN** its identifier, mapped name and complete arguments are preserved once and an ordinary stop is upgraded to tool use
+
+#### Scenario: Usage follows the finish reason
+- **WHEN** a choice finishes and a usage-only chunk precedes the stream terminator
+- **THEN** the single terminal result includes that usage and any supported cache counters
+
+### Requirement: Chat Completions terminal outcome
+For an active caller, a Chat Completions adapter SHALL distinguish successful termination from provider errors and incomplete input. An explicit upstream error MUST take precedence over pending success. Caller cancellation MUST stop processing without fabricating a provider outcome.
+
+#### Scenario: Sentinel without a finish reason
+- **WHEN** the provider sends content followed by `[DONE]` with no explicit finish reason
+- **THEN** the stream completes once with tool use if a tool call was observed and ordinary completion otherwise
+
+#### Scenario: Clean EOF after finish
+- **WHEN** the provider sends a non-empty finish reason and closes cleanly without `[DONE]`
+- **THEN** the stream completes once with the normalized reason and available usage
+
+#### Scenario: Premature close
+- **WHEN** the upstream closes without a finish reason or `[DONE]` while the caller is still connected
+- **THEN** the adapter reports a stream error and does not treat partial content as a completed answer
+
+#### Scenario: Error followed by a sentinel
+- **WHEN** a non-null upstream `error` arrives before `[DONE]`, even after a pending finish reason
+- **THEN** the adapter reports one failure and never emits successful completion for that stream
+
+#### Scenario: Read failure or cancellation
+- **WHEN** the body read fails rather than reaching clean EOF
+- **THEN** a genuine upstream failure is reported as an error, while caller cancellation terminates promptly without reporting a provider failure
+
+### Requirement: Copilot thinking history replay
+Native Copilot Messages forwarding SHALL omit empty unsigned assistant thinking placeholders when other content remains and preserve signed thinking, text, tool data and block order.
+
+#### Scenario: Claude Code continues a tool turn
+- **WHEN** an assistant thinking placeholder with empty thinking and signature precedes tool use and the user supplies its result
+- **THEN** Copilot receives the original call and result without the placeholder
+
+#### Scenario: Protected content
+- **WHEN** the history has a signed thinking block or a thinking-shaped object inside tool arguments
+- **THEN** those values survive forwarding unchanged

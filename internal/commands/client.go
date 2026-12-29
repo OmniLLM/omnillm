@@ -40,8 +40,12 @@ func (e *serverResponseError) Error() string {
 // NewClient builds a Client from cobra persistent flags and environment variables.
 func NewClient(cmd *cobra.Command) *Client {
 	server := os.Getenv("OMNILLM_SERVER")
-	if v, err := cmd.Root().PersistentFlags().GetString("server"); err == nil && v != "" {
-		server = v
+	if flag := cmd.Root().PersistentFlags().Lookup("server"); flag != nil {
+		if value := flag.Value.String(); flag.Changed && value != "" {
+			server = value
+		} else if server == "" {
+			server = flag.DefValue
+		}
 	}
 	if server == "" {
 		server = "http://127.0.0.1:5000"

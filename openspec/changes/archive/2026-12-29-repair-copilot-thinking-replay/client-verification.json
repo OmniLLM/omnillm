@@ -1,0 +1,8 @@
+[
+  {"client":"claude-code","mode":"live","status":"pass","route":"/v1/messages","model":"claude-opus-5.6","nativeCalls":5,"observedResults":5,"events":["call:1","result:1","call:2","result:2","call:3","result:3","call:4","result:4","call:5","result:5","terminal"],"exitCode":0},
+  {"client":"codex-cli","mode":"live","status":"pass","route":"/v1/responses","model":"gpt-5.6-sol","nativeCalls":5,"observedResults":5,"events":["call:1","result:1","call:2","result:2","call:3","result:3","call:4","result:4","call:5","result:5","terminal"],"exitCode":0},
+  {"client":"droid","mode":"live","status":"pass","route":"/v1/responses","model":"gpt-5.6-sol","nativeCalls":5,"observedResults":5,"events":["call:1","result:1","call:2","result:2","call:3","result:3","call:4","result:4","call:5","result:5","terminal"],"exitCode":0},
+  {"client":"github-copilot-cli-custom-provider","mode":"live","status":"pass","route":"/v1/chat/completions","model":"gpt-5.6-sol","nativeCalls":5,"observedResults":5,"events":["call:1","result:1","call:2","result:2","call:3","result:3","call:4","result:4","call:5","result:5","terminal"],"exitCode":0},
+  {"client":"opencode","mode":"live","status":"pass","route":"/v1/chat/completions","model":"gpt-5.6-sol","nativeCalls":5,"observedResults":5,"events":["call:1","result:1","call:2","result:2","call:3","result:3","call:4","result:4","call:5","result:5","terminal"],"exitCode":0},
+  {"client":"grok-build-cli","mode":"live","status":"pass","route":"/v1/chat/completions","model":"gpt-5.6-sol","nativeCalls":5,"observedResults":5,"events":["call:1","result:1","call:2","result:2","call:3","result:3","call:4","result:4","call:5","result:5","terminal"],"exitCode":0}
+]
